@@ -26,6 +26,8 @@ DENSE = "dense"
 _K1 = 1.2
 _B = 0.75
 _BATCH = 256
+_PREFIX = 5
+_PREFIX_FROM = 6
 
 _WORD = re.compile(r"[0-9A-Za-zА-Яа-яЁё_]+")
 # Части идентификатора в CamelCase: HTTPСоединение → HTTP, Соединение
@@ -56,7 +58,12 @@ def _stem(word: str) -> str:
 
 
 def tokenize(text: str) -> list[str]:
-    """Токены для BM25: основы слов и частей CamelCase, плюс «=имя» для целых идентификаторов."""
+    """Токены для BM25: основы слов и частей CamelCase, «=имя» для целых идентификаторов
+    и «~префикс» из 5 букв для длинных слов.
+
+    Префикс страхует стеммер: Snowball сводит «этикетки» к «этикетк», а «этикеток»
+    оставляет как есть, и без префикса такие формы не совпали бы.
+    """
     tokens: list[str] = []
     for word in _WORD.findall(text):
         parts = [normalize(part) for part in _CAMEL.findall(word)]
@@ -64,7 +71,11 @@ def tokenize(text: str) -> list[str]:
             tokens.append("=" + normalize(word))
         elif not parts:
             parts = [normalize(word)]
-        tokens.extend(_stem(part) for part in parts if len(part) > 1 or part.isdigit())
+        for part in parts:
+            if len(part) > 1 or part.isdigit():
+                tokens.append(_stem(part))
+                if len(part) >= _PREFIX_FROM and not part.isdigit():
+                    tokens.append("~" + part[:_PREFIX])
     return tokens
 
 
