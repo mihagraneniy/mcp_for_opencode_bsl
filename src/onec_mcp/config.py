@@ -39,6 +39,9 @@ class Settings:
     qdrant_url: str = "http://localhost:6333"
     help_collection: str = "onec_help"
     code_collection: str = "onec_code"
+    # MCP-сервер стандартов v8std в соседнем контейнере; пусто — его инструментов нет
+    v8std_url: str = ""
+    v8std_timeout: int = 60
     # Папка bin платформы с файлами *_ru.hbk (путь в контейнере) и тот же путь на машине
     # пользователя — из него берём номер версии
     platform_help_dir: Path = Path("/platform")
@@ -76,6 +79,8 @@ class Settings:
             qdrant_url=_env("QDRANT_URL", "http://localhost:6333"),
             help_collection=_env("HELP_COLLECTION", "onec_help"),
             code_collection=_env("CODE_COLLECTION", "onec_code"),
+            v8std_url=_env("V8STD_URL"),
+            v8std_timeout=_int("V8STD_TIMEOUT", 60),
             platform_help_dir=Path(_env("PLATFORM_HELP_DIR", "/platform")),
             host_platform_dir=_env("HOST_PLATFORM_DIR"),
             platform_version=_env("PLATFORM_VERSION"),

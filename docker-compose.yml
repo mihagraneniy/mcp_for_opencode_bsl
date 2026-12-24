@@ -1,5 +1,7 @@
-# onec-mcp: один MCP-сервер для 1С. Настройки — в .env (образец: .env.example),
-# список проектов — в projects.yaml (образец: projects.example.yaml).
+# onec-mcp: один MCP-адрес для opencode (http://127.0.0.1:8000/mcp).
+# Внутри: сервер onec-mcp, Qdrant для индексов и сервер стандартов v8std
+# (github.com/zeegin/v8std), инструменты которого onec-mcp отдаёт через себя.
+# Настройки — в .env (образец: .env.example), проекты — в projects.yaml.
 
 services:
   onec-mcp:
@@ -9,6 +11,7 @@ services:
     restart: unless-stopped
     depends_on:
       - qdrant
+      - v8std
     ports:
       # Только с этой машины
       - "127.0.0.1:${ONEC_MCP_PORT:-8000}:8000"
@@ -31,6 +34,8 @@ services:
       EMBEDDINGS_QUERY_PREFIX: ${EMBEDDINGS_QUERY_PREFIX:-}
       EMBEDDINGS_DOCUMENT_PREFIX: ${EMBEDDINGS_DOCUMENT_PREFIX:-}
       MAX_RESULTS: ${MAX_RESULTS:-5}
+      # Пусто — инструменты v8std не подключаются
+      V8STD_URL: ${V8STD_URL-http://v8std:8000/mcp}
     volumes:
       - ${PROJECTS_ROOT}:/projects:ro
       - ./projects.yaml:/app/projects.yaml:ro
@@ -58,3 +63,46 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+  v8std:
+    # Готовый образ сервера стандартов; при первом запуске качает индекс с v8std.ru
+    image: ${V8STD_MCP_IMAGE:-ghcr.io/zeegin/v8std-mcp:stable}
+    container_name: onec-mcp-v8std
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    init: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001"]
+    mem_limit: 1536m
+    volumes:
+      - v8std-cache:/var/lib/v8std-mcp
+    environment:
+      V8STD_MCP_SITE_URL: ${V8STD_MCP_SITE_URL:-https://v8std.ru/}
+      V8STD_MCP_MAX_SNIPPET_CHARS: ${V8STD_MCP_MAX_SNIPPET_CHARS:-4000}
+    # Порт наружу не публикуем. Имя v8std нужно разрешить: по умолчанию сервер
+    # принимает только Host 127.0.0.1 и localhost
+    command:
+      - --transport
+      - streamable-http
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --allowed-host
+      - v8std:*
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      start_period: 90s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  v8std-cache:

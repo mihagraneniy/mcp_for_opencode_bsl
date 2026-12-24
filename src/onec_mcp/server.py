@@ -14,6 +14,7 @@ from .code import CodeError, CodeService
 from .config import Settings
 from .help import KIND_NAMES, HelpError, HelpService
 from .projects import ProjectError, load_projects, to_host_path
+from .v8std import SEARCH_TYPES, V8stdClient, V8stdError, V8stdService
 
 INSTRUCTIONS = (
     "Сервер для разработки на 1С. После каждой правки модуля BSL вызывай check_code "
@@ -22,13 +23,21 @@ INSTRUCTIONS = (
 )
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+V8STD_INSTRUCTIONS = (
+    " Стандарты разработки 1С и диагностики (АПК, BSLLS, EDT) — инструменты v8std_*: "
+    "v8std_search для поиска, v8std_explain_diagnostics для кодов из check_code."
+)
 
 
-def build_server(settings: Settings | None = None) -> FastMCP:
+def build_server(
+    settings: Settings | None = None, *, v8std_client: V8stdClient | None = None
+) -> FastMCP:
     settings = settings or Settings.from_env()
+    if v8std_client is None and settings.v8std_url:
+        v8std_client = V8stdClient(settings.v8std_url, timeout=settings.v8std_timeout)
     mcp = FastMCP(
         "onec-mcp",
-        instructions=INSTRUCTIONS,
+        instructions=INSTRUCTIONS + (V8STD_INSTRUCTIONS if v8std_client else ""),
         host=settings.host,
         port=settings.port,
         stateless_http=True,
@@ -154,4 +163,96 @@ def build_server(settings: Settings | None = None) -> FastMCP:
             lines.append(f"- {project.name}: {where}{extra}")
         return "\n".join(lines)
 
+    if v8std_client is not None:
+        _register_v8std(
+            mcp,
+            V8stdService(
+                v8std_client,
+                max_results=settings.max_results,
+                max_chars=settings.max_answer_chars,
+            ),
+        )
     return mcp
+
+
+def _register_v8std(mcp: FastMCP, service: V8stdService) -> None:
+    """Инструменты стандартов v8std: те же имена, короткие ответы."""
+
+    async def guarded(call) -> str:
+        try:
+            return await call
+        except V8stdError as error:
+            return f"Ошибка: {error}"
+
+    @mcp.tool(
+        name="v8std_search",
+        description=(
+            "Найти стандарты разработки 1С, диагностики (АПК, BSLLS, EDT) и приёмы "
+            "на v8std.ru по вопросу, теме или коду. Возвращает до 5 страниц с id."
+        ),
+        annotations=READ_ONLY,
+        structured_output=False,
+    )
+    async def v8std_search(
+        query: Annotated[str, Field(description="Вопрос, тема, код диагностики")],
+        types: Annotated[
+            list[str] | None,
+            Field(description="Типы страниц: " + ", ".join(SEARCH_TYPES) + ". Можно не указывать"),
+        ] = None,
+    ) -> str:
+        return await guarded(service.search(query, types))
+
+    @mcp.tool(
+        name="v8std_get_page",
+        description="Текст страницы v8std (Markdown) по id, псевдониму или адресу из v8std_search.",
+        annotations=READ_ONLY,
+        structured_output=False,
+    )
+    async def v8std_get_page(
+        page: Annotated[str, Field(description="id, псевдоним или адрес страницы")],
+    ) -> str:
+        return await guarded(service.get_page(page))
+
+    @mcp.tool(
+        name="v8std_get_related",
+        description="Связанные страницы v8std: стандарты диагностики, диагностики стандарта.",
+        annotations=READ_ONLY,
+        structured_output=False,
+    )
+    async def v8std_get_related(
+        page: Annotated[str, Field(description="id, псевдоним или адрес страницы")],
+        relations: Annotated[
+            list[str] | None,
+            Field(description="Виды связей: standard, diagnostic, edt_check, related"),
+        ] = None,
+    ) -> str:
+        return await guarded(service.get_related(page, relations))
+
+    @mcp.tool(
+        name="v8std_explain_snippet",
+        description=(
+            "Подобрать стандарты и диагностики v8std к фрагменту кода BSL или запроса "
+            "(одна процедура, до 4000 символов). Это подсказка, а не анализ кода."
+        ),
+        annotations=READ_ONLY,
+        structured_output=False,
+    )
+    async def v8std_explain_snippet(
+        snippet: Annotated[str, Field(description="Фрагмент кода BSL или текста запроса")],
+        language: Annotated[str, Field(description="auto, bsl или sdbl")] = "auto",
+    ) -> str:
+        return await guarded(service.explain_snippet(snippet, language))
+
+    @mcp.tool(
+        name="v8std_explain_diagnostics",
+        description=(
+            "Объяснить коды диагностик: bslls:Код (из check_code), АПК:номер, v8cs:id. "
+            "Возвращает суть и связанные стандарты."
+        ),
+        annotations=READ_ONLY,
+        structured_output=False,
+    )
+    async def v8std_explain_diagnostics(
+        codes: Annotated[list[str], Field(description="Коды, например [\"bslls:LineLength\"]")],
+    ) -> str:
+        return await guarded(service.explain_diagnostics(codes))

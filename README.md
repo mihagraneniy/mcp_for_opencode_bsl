@@ -16,6 +16,10 @@ MCP-сервер для разработки на 1С:Предприятие 8.3
 | `help_get(type, member?)` | Страница справки: синтаксис, параметры, доступность, пример |
 | `code_search(query, project?, module?)` | Поиск процедур и функций конфигурации: модуль, сигнатура, комментарий, `путь:строки` |
 | `list_projects()` | Проекты из `projects.yaml` и сколько их процедур в индексе |
+| `v8std_search`, `v8std_get_page`, `v8std_get_related`, `v8std_explain_snippet`, `v8std_explain_diagnostics` | Стандарты разработки 1С и диагностики с [v8std.ru](https://v8std.ru) (сервер [zeegin/v8std](https://github.com/zeegin/v8std)) |
+
+Все инструменты доступны по одному адресу `/mcp`: сервер v8std работает в соседнем
+контейнере, onec-mcp пересылает ему вызовы и сокращает ответы под небольшую модель.
 
 ## Запуск
 
@@ -28,6 +32,15 @@ docker compose up -d --build
 docker compose exec onec-mcp onec-mcp reindex help
 docker compose exec onec-mcp onec-mcp reindex code
 ```
+
+Справка платформы берётся локально: в контейнер только для чтения монтируется папка `bin`
+установленной 1С (`PLATFORM_BIN` в `.env`). Если Docker работает на машине без 1С,
+скопируйте с машины с платформой три файла `shcntx_ru.hbk`, `shlang_ru.hbk`, `shquery_ru.hbk`
+в любую папку и укажите её в `PLATFORM_BIN`. В имени папки лучше оставить номер версии
+(например `C:/1c/help/8.5.1.1529`): из него берётся версия для ответов.
+
+Сервер стандартов v8std при первом запуске скачивает индекс с v8std.ru (нужен интернет) и
+хранит его в томе `v8std-cache`. Отключить его: `V8STD_URL=` в `.env`.
 
 `reindex help` читает справку установленной платформы (`PLATFORM_BIN`, файлы `shcntx_ru.hbk`,
 `shlang_ru.hbk`, `shquery_ru.hbk`) и складывает её в Qdrant. Запускайте после установки

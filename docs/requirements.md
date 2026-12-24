@@ -83,6 +83,10 @@
 
 Текст процедуры агент читает обычным чтением файла по ссылке из `code_search`. Отдельный `code_get` не нужен.
 
+### Стандарты v8std
+
+Сервер [zeegin/v8std](https://github.com/zeegin/v8std) (готовый образ `ghcr.io/zeegin/v8std-mcp`) запускается тем же compose в соседнем контейнере. onec-mcp отдаёт его пять инструментов под теми же именами (`v8std_search`, `v8std_get_page`, `v8std_get_related`, `v8std_explain_snippet`, `v8std_explain_diagnostics`) через свой адрес `/mcp` и сокращает ответы: вместо JSON — до 5 записей текстом. В opencode остаётся одна запись. Если `V8STD_URL` пуст, этих инструментов нет.
+
 ## 7. Установка через opencode (`INSTALL.md`)
 
 Порядок действий для агента:

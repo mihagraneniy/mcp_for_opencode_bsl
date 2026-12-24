@@ -12,23 +12,27 @@ jobs:
     name: Линтер и модульные тесты
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: pip install -e ".[dev]"
-      - run: ruff check .
-      - run: pytest -m "not integration and not qdrant" -v
+      - name: Линтер
+        run: ruff check --output-format=github .
+      - name: Модульные тесты
+        # Запускаем и при замечаниях линтера, чтобы видеть оба результата сразу
+        if: success() || failure()
+        run: pytest -m "not integration and not qdrant" -v
 
   bsl-ls:
     name: Интеграция с BSL LS
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -52,8 +56,8 @@ jobs:
     env:
       QDRANT_TEST_URL: http://localhost:6333
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - run: pip install -e ".[dev]"
@@ -70,7 +74,7 @@ jobs:
     name: Образ и проверка сервера
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: docker build -t onec-mcp:ci .
       - name: check_code из командной строки
         run: |
