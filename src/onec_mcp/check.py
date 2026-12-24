@@ -23,6 +23,7 @@ from .projects import (
     to_container_path,
     to_host_path,
 )
+from .tx_check import STANDARD, TxIssue, check_transactions
 
 Analyzer = Callable[[Path, Settings], Awaitable[list[Diagnostic]]]
 
@@ -86,6 +87,8 @@ def format_result(
     display: Callable[[str], str],
     platform: PlatformReport | None = None,
     only_code: str | None = None,
+    transactions: list[TxIssue] | None = None,
+    tx_note: str = "",
 ) -> CheckResult:
     """Ответ модели. Ошибки и предупреждения — списком, замечания и подсказки — счётчиками
     по кодам (их список — по only_code), чтобы стилевой шум не забивал контекст."""
@@ -132,6 +135,8 @@ def format_result(
         lines.append(f"Уровень изменён настройкой SEVERITY_OVERRIDES: {moved}.")
     if platform is not None:
         lines += ["", *_platform_lines(platform, settings.max_diagnostics)]
+    if transactions or tx_note:
+        lines += ["", *_tx_lines(transactions or [], tx_note, settings.max_diagnostics)]
     lines += ["", NOT_CHECKED]
     return CheckResult(text="\n".join(lines), errors=errors)
 
@@ -147,6 +152,17 @@ def _folded_lines(minor: list[Diagnostic]) -> list[str]:
         f"Список по одному коду: check_code с diagnostic=\"{top[0][0]}\". "
         "Что значит код — v8std_explain_diagnostics([\"bslls:Код\"]), если подключён v8std.",
     ]
+
+
+def _tx_lines(issues: list[TxIssue], note: str, limit: int) -> list[str]:
+    if note:
+        return [f"Проверка транзакций пропущена: {note}"]
+    lines = [f"Транзакции: замечаний {len(issues)}."]
+    lines += [f"- {i.label}:{i.line} {i.code} — {i.message}" for i in issues[:limit]]
+    if len(issues) > limit:
+        lines.append(f"Показано {limit} из {len(issues)}.")
+    lines.append(STANDARD)
+    return lines
 
 
 def _platform_lines(report: PlatformReport, limit: int) -> list[str]:
@@ -217,6 +233,7 @@ async def _check_text(
         display=lambda _: CODE_LABEL,
         platform=platform,
         only_code=only_code,
+        transactions=check_transactions([(CODE_LABEL, code)]),
     )
 
 
@@ -262,7 +279,8 @@ async def _check_path(
             shutil.copy2(real, Path(tmp) / real.name)
             diagnostics = await analyzer(Path(tmp), settings)
         shown = host(target)
-        platform = await _platform([(shown, _read(real))], lookup, project)
+        source = [(shown, _read(real))]
+        platform = await _platform(source, lookup, project)
         return format_result(
             diagnostics,
             files=1,
@@ -270,6 +288,7 @@ async def _check_path(
             display=lambda _: shown,
             platform=platform,
             only_code=only_code,
+            transactions=check_transactions(source),
         )
 
     if real.is_dir():
@@ -282,9 +301,12 @@ async def _check_path(
             return host(f"{target.rstrip('/')}/{rel}")
 
         sources: list[Source] = []
-        if lookup is not None and len(modules) <= MAX_PLATFORM_FILES:
+        if len(modules) <= MAX_PLATFORM_FILES:
             sources = [(display(m.relative_to(real).as_posix()), _read(m)) for m in modules]
-        platform = await _platform(sources, lookup, project, total=len(modules))
+        platform = await _platform(
+            sources if lookup is not None else [], lookup, project, total=len(modules)
+        )
+        too_many = len(modules) > MAX_PLATFORM_FILES
         return format_result(
             diagnostics,
             files=len(modules),
@@ -292,6 +314,8 @@ async def _check_path(
             display=display,
             platform=platform,
             only_code=only_code,
+            transactions=check_transactions(sources),
+            tx_note=f"модулей больше {MAX_PLATFORM_FILES}, сузьте проверку" if too_many else "",
         )
 
     raise CheckError(f"Путь не найден: {path}")

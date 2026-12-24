@@ -111,6 +111,24 @@ async def test_severity_overrides(settings: Settings) -> None:
     assert result.text.index("Ошибки:") < result.text.index("Предупреждения:")
 
 
+async def test_transactions_section(settings: Settings) -> None:
+    code = "Процедура А()\n\tНачатьТранзакцию();\n\tЗафиксироватьТранзакцию();\nКонецПроцедуры\n"
+    result = await run_check(
+        code=code, path=None, project=None, settings=settings, analyzer=FakeAnalyzer([])
+    )
+    assert "Транзакции: замечаний 1." in result.text
+    assert f"- {CODE_LABEL}:2 tx.no-try — " in result.text
+    assert "Эталон: НачатьТранзакцию" in result.text
+    # Ошибкой это не считается: код возврата зависит только от BSL LS
+    assert result.errors == 0
+
+    clean = await run_check(
+        code="Процедура Т()\nКонецПроцедуры", path=None, project=None, settings=settings,
+        analyzer=FakeAnalyzer([]),
+    )
+    assert "Транзакции" not in clean.text
+
+
 def test_parse_overrides() -> None:
     assert parse_overrides("UnknownMember=info; Typo = HINT;") == (
         ("UnknownMember", "info"),
