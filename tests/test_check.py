@@ -7,7 +7,7 @@ import pytest
 
 from onec_mcp.bsl_ls import Diagnostic
 from onec_mcp.check import CODE_LABEL, CheckError, run_check
-from onec_mcp.config import Settings
+from onec_mcp.config import Settings, parse_overrides
 from onec_mcp.projects import ProjectError
 
 pytestmark = pytest.mark.anyio
@@ -59,6 +59,66 @@ async def test_output_is_limited(settings: Settings) -> None:
     )
     assert result.text.count(f"- {CODE_LABEL}:") == 2
     assert "Показано 2 из 5" in result.text
+
+
+async def test_minor_diagnostics_are_folded(settings: Settings) -> None:
+    fake = FakeAnalyzer(
+        [_d("warning", 2), _d("info", 3, code="Typo"), _d("info", 4, code="Typo"), _d("hint", 5)]
+    )
+    result = await run_check(code="x", path=None, project=None, settings=settings, analyzer=fake)
+    assert "замечаний: 3." in result.text
+    assert result.text.count(f"- {CODE_LABEL}:") == 1
+    assert "Замечания:" not in result.text and "Подсказки:" not in result.text
+    assert "Свёрнуто замечаний и подсказок: 3 (Typo ×2, X ×1)." in result.text
+    assert 'diagnostic="Typo"' in result.text
+
+
+async def test_only_minor_diagnostics(settings: Settings) -> None:
+    fake = FakeAnalyzer([_d("info", 3, code="Typo")])
+    result = await run_check(code="x", path=None, project=None, settings=settings, analyzer=fake)
+    assert "Ошибок и предупреждений нет." in result.text
+    assert "Проблем не найдено." not in result.text
+
+
+async def test_filter_by_code_shows_folded(settings: Settings) -> None:
+    fake = FakeAnalyzer([_d("warning", 2), _d("info", 3, code="Typo"), _d("info", 7, code="Typo")])
+    result = await run_check(
+        code="x", path=None, project=None, settings=settings, analyzer=fake, only_code="typo"
+    )
+    assert f"- {CODE_LABEL}:3:1 Typo — текст" in result.text
+    assert f"- {CODE_LABEL}:7:1 Typo — текст" in result.text
+    assert f"- {CODE_LABEL}:2:1 X" not in result.text
+    assert "Свёрнуто" not in result.text
+
+    result = await run_check(
+        code="x", path=None, project=None, settings=settings, analyzer=fake, only_code="Нет"
+    )
+    assert "Диагностик с кодом Нет нет." in result.text
+
+
+async def test_severity_overrides(settings: Settings) -> None:
+    # По умолчанию UnknownMember понижается до info и уходит в свёрнутые
+    fake = FakeAnalyzer([_d("warning", 2, code="UnknownMember"), _d("info", 3, code="Typo")])
+    result = await run_check(code="x", path=None, project=None, settings=settings, analyzer=fake)
+    assert "предупреждений: 0" in result.text
+    assert "UnknownMember ×1" in result.text
+    assert "SEVERITY_OVERRIDES: UnknownMember warning→info (1)" in result.text
+
+    # Повышение до error меняет и порядок, и код возврата
+    strict = replace(settings, severity_overrides=(("Typo", "error"),))
+    result = await run_check(code="x", path=None, project=None, settings=strict, analyzer=fake)
+    assert result.errors == 1
+    assert result.text.index("Ошибки:") < result.text.index("Предупреждения:")
+
+
+def test_parse_overrides() -> None:
+    assert parse_overrides("UnknownMember=info; Typo = HINT;") == (
+        ("UnknownMember", "info"),
+        ("Typo", "hint"),
+    )
+    assert parse_overrides("-") == () == parse_overrides(" ")
+    with pytest.raises(ValueError, match="SEVERITY_OVERRIDES"):
+        parse_overrides("Typo=critical")
 
 
 @pytest.mark.parametrize(("code", "path"), [(None, None), ("  ", None), ("x", "y")])

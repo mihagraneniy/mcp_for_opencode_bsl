@@ -24,6 +24,7 @@ services:
       JAVA_OPTS: ${JAVA_OPTS:--Xmx1g}
       CHECK_TIMEOUT: ${CHECK_TIMEOUT:-180}
       MAX_DIAGNOSTICS: ${MAX_DIAGNOSTICS:-20}
+      SEVERITY_OVERRIDES: ${SEVERITY_OVERRIDES:-UnknownMember=info}
       QDRANT_URL: http://qdrant:6333
       PLATFORM_HELP_DIR: /platform
       # Из пути берём номер версии платформы

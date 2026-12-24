@@ -51,7 +51,8 @@ def build_server(
         description=(
             "Проверить BSL-код: BSL Language Server и вызовы платформы по справке. "
             "Передай code (текст модуля или фрагмента) или path (файл .bsl или папка "
-            "выгрузки). Возвращает ошибки и предупреждения со строками."
+            "выгрузки). Возвращает ошибки и предупреждения со строками, замечания — "
+            "счётчиками по кодам."
         ),
         annotations=READ_ONLY,
         structured_output=False,
@@ -60,10 +61,19 @@ def build_server(
         code: Annotated[str | None, Field(description="Текст на BSL")] = None,
         path: Annotated[str | None, Field(description="Файл .bsl или папка")] = None,
         project: Annotated[str | None, Field(description="Имя проекта из list_projects")] = None,
+        diagnostic: Annotated[
+            str | None,
+            Field(description="Код диагностики: показать все её места, включая свёрнутые"),
+        ] = None,
     ) -> str:
         try:
             result = await run_check(
-                code=code, path=path, project=project, settings=settings, lookup=help_service
+                code=code,
+                path=path,
+                project=project,
+                settings=settings,
+                lookup=help_service,
+                only_code=diagnostic,
             )
         except (CheckError, ProjectError, BslLsError) as error:
             return f"Ошибка: {error}"

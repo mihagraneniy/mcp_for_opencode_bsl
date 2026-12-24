@@ -16,6 +16,27 @@ def _int(name: str, default: int) -> int:
     return int(raw) if raw else default
 
 
+SEVERITY_LEVELS = ("error", "warning", "info", "hint")
+
+
+def parse_overrides(text: str) -> tuple[tuple[str, str], ...]:
+    """«Код=уровень;Код=уровень» → пары. «-» или пусто — без переназначений."""
+    if text.strip() in ("", "-"):
+        return ()
+    allowed = ", ".join(SEVERITY_LEVELS)
+    pairs: list[tuple[str, str]] = []
+    for item in filter(str.strip, text.split(";")):
+        code, sep, level = item.partition("=")
+        code, level = code.strip(), level.strip().lower()
+        if not sep or not code or level not in SEVERITY_LEVELS:
+            raise ValueError(
+                f"SEVERITY_OVERRIDES: неверный элемент «{item.strip()}», "
+                f"нужно Код=уровень, уровень: {allowed}"
+            )
+        pairs.append((code, level))
+    return tuple(pairs)
+
+
 @dataclass(frozen=True)
 class Settings:
     # Адрес и порт MCP-сервера внутри контейнера
@@ -35,6 +56,9 @@ class Settings:
     check_timeout: int = 180
     # Сколько диагностик показывать в одном ответе (слабой модели — немного)
     max_diagnostics: int = 20
+    # Переназначение уровней диагностик BSL LS: UnknownMember даёт много ложных
+    # «метод не известен», а неизвестные методы платформы ловит проверка по справке
+    severity_overrides: tuple[tuple[str, str], ...] = (("UnknownMember", "info"),)
     # Qdrant: адрес (":memory:" — в памяти процесса, для тестов) и коллекция справки
     qdrant_url: str = "http://localhost:6333"
     help_collection: str = "onec_help"
@@ -76,6 +100,9 @@ class Settings:
             bsl_ls_version=_env("BSL_LS_VERSION", "?"),
             check_timeout=_int("CHECK_TIMEOUT", 180),
             max_diagnostics=_int("MAX_DIAGNOSTICS", 20),
+            severity_overrides=parse_overrides(
+                os.environ.get("SEVERITY_OVERRIDES", "UnknownMember=info")
+            ),
             qdrant_url=_env("QDRANT_URL", "http://localhost:6333"),
             help_collection=_env("HELP_COLLECTION", "onec_help"),
             code_collection=_env("CODE_COLLECTION", "onec_code"),

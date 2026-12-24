@@ -7,11 +7,11 @@ import shutil
 import tempfile
 from collections import Counter
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import bsl_ls
-from .bsl_ls import Diagnostic
+from .bsl_ls import SEVERITY_ORDER, Diagnostic
 from .config import Settings
 from .help import HelpError
 from .platform_check import HelpLookup, PlatformReport, check_platform, global_module_exports
@@ -29,6 +29,9 @@ Analyzer = Callable[[Path, Settings], Awaitable[list[Diagnostic]]]
 BSL_SUFFIXES = {".bsl", ".os"}
 CODE_LABEL = "<код>"
 MAX_MESSAGE = 200
+# Сколько кодов свёрнутых замечаний перечислять в ответе
+MAX_FOLDED_CODES = 8
+MINOR = ("info", "hint")
 _SECTIONS = {
     "error": "Ошибки",
     "warning": "Предупреждения",
@@ -58,6 +61,23 @@ def _short(message: str) -> str:
     return message if len(message) <= MAX_MESSAGE else message[: MAX_MESSAGE - 1] + "…"
 
 
+def apply_overrides(
+    diagnostics: list[Diagnostic], overrides: tuple[tuple[str, str], ...]
+) -> tuple[list[Diagnostic], Counter[tuple[str, str, str]]]:
+    """Меняет уровни диагностик по SEVERITY_OVERRIDES и заново сортирует их."""
+    table = {code.lower(): level for code, level in overrides}
+    changed: Counter[tuple[str, str, str]] = Counter()
+    result: list[Diagnostic] = []
+    for item in diagnostics:
+        level = table.get(item.code.lower())
+        if level and level != item.severity:
+            changed[(item.code, item.severity, level)] += 1
+            item = replace(item, severity=level)
+        result.append(item)
+    result.sort(key=lambda d: (SEVERITY_ORDER[d.severity], d.path, d.line, d.column))
+    return result, changed
+
+
 def format_result(
     diagnostics: list[Diagnostic],
     *,
@@ -65,18 +85,31 @@ def format_result(
     settings: Settings,
     display: Callable[[str], str],
     platform: PlatformReport | None = None,
+    only_code: str | None = None,
 ) -> CheckResult:
+    """Ответ модели. Ошибки и предупреждения — списком, замечания и подсказки — счётчиками
+    по кодам (их список — по only_code), чтобы стилевой шум не забивал контекст."""
+    diagnostics, changed = apply_overrides(diagnostics, settings.severity_overrides)
     counts = Counter(d.severity for d in diagnostics)
     errors = counts["error"]
     lines = [
         f"BSL LS {settings.bsl_ls_version}: файлов {files}. Ошибок: {errors}, "
         f"предупреждений: {counts['warning']}, замечаний: {counts['info'] + counts['hint']}."
     ]
-    if not diagnostics:
-        lines.append("Проблем не найдено.")
+    if only_code:
+        wanted = only_code.strip().lower()
+        listed = [d for d in diagnostics if d.code.lower() == wanted]
+        minor: list[Diagnostic] = []
     else:
+        listed = [d for d in diagnostics if d.severity not in MINOR]
+        minor = [d for d in diagnostics if d.severity in MINOR]
+    if only_code and not listed:
+        lines.append(f"Диагностик с кодом {only_code.strip()} нет.")
+    elif not listed:
+        lines.append("Ошибок и предупреждений нет." if minor else "Проблем не найдено.")
+    if listed:
         section = None
-        for item in diagnostics[: settings.max_diagnostics]:
+        for item in listed[: settings.max_diagnostics]:
             if item.severity != section:
                 section = item.severity
                 lines += ["", f"{_SECTIONS[section]}:"]
@@ -84,16 +117,36 @@ def format_result(
             lines.append(
                 f"- {display(item.path)}:{item.line}:{item.column}{code} — {_short(item.message)}"
             )
-        if len(diagnostics) > settings.max_diagnostics:
+        if len(listed) > settings.max_diagnostics:
             lines += [
                 "",
-                f"Показано {settings.max_diagnostics} из {len(diagnostics)}. "
+                f"Показано {settings.max_diagnostics} из {len(listed)}. "
                 "Исправьте ошибки и проверьте снова или сузьте проверку до файла.",
             ]
+    if minor:
+        lines += ["", *_folded_lines(minor)]
+    if changed:
+        moved = ", ".join(
+            f"{code} {before}→{after} ({count})" for (code, before, after), count in changed.items()
+        )
+        lines.append(f"Уровень изменён настройкой SEVERITY_OVERRIDES: {moved}.")
     if platform is not None:
         lines += ["", *_platform_lines(platform, settings.max_diagnostics)]
     lines += ["", NOT_CHECKED]
     return CheckResult(text="\n".join(lines), errors=errors)
+
+
+def _folded_lines(minor: list[Diagnostic]) -> list[str]:
+    by_code = Counter(d.code or "без кода" for d in minor)
+    top = by_code.most_common(MAX_FOLDED_CODES)
+    listed = ", ".join(f"{code} ×{count}" for code, count in top)
+    if len(by_code) > len(top):
+        listed += f" и ещё кодов: {len(by_code) - len(top)}"
+    return [
+        f"Свёрнуто замечаний и подсказок: {len(minor)} ({listed}).",
+        f"Список по одному коду: check_code с diagnostic=\"{top[0][0]}\". "
+        "Что значит код — v8std_explain_diagnostics([\"bslls:Код\"]), если подключён v8std.",
+    ]
 
 
 def _platform_lines(report: PlatformReport, limit: int) -> list[str]:
@@ -149,6 +202,7 @@ async def _check_text(
     settings: Settings,
     analyzer: Analyzer,
     lookup: HelpLookup | None,
+    only_code: str | None = None,
 ) -> CheckResult:
     project = _optional_project(project_name, settings) if lookup is not None else None
     with tempfile.TemporaryDirectory(prefix="check-") as tmp:
@@ -157,7 +211,12 @@ async def _check_text(
         diagnostics = await analyzer(Path(tmp), settings)
     platform = await _platform([(CODE_LABEL, code)], lookup, project)
     return format_result(
-        diagnostics, files=1, settings=settings, display=lambda _: CODE_LABEL, platform=platform
+        diagnostics,
+        files=1,
+        settings=settings,
+        display=lambda _: CODE_LABEL,
+        platform=platform,
+        only_code=only_code,
     )
 
 
@@ -178,6 +237,7 @@ async def _check_path(
     settings: Settings,
     analyzer: Analyzer,
     lookup: HelpLookup | None,
+    only_code: str | None = None,
 ) -> CheckResult:
     root = settings.projects_root
     projects = load_projects(settings.projects_file, root)
@@ -204,7 +264,12 @@ async def _check_path(
         shown = host(target)
         platform = await _platform([(shown, _read(real))], lookup, project)
         return format_result(
-            diagnostics, files=1, settings=settings, display=lambda _: shown, platform=platform
+            diagnostics,
+            files=1,
+            settings=settings,
+            display=lambda _: shown,
+            platform=platform,
+            only_code=only_code,
         )
 
     if real.is_dir():
@@ -221,7 +286,12 @@ async def _check_path(
             sources = [(display(m.relative_to(real).as_posix()), _read(m)) for m in modules]
         platform = await _platform(sources, lookup, project, total=len(modules))
         return format_result(
-            diagnostics, files=len(modules), settings=settings, display=display, platform=platform
+            diagnostics,
+            files=len(modules),
+            settings=settings,
+            display=display,
+            platform=platform,
+            only_code=only_code,
         )
 
     raise CheckError(f"Путь не найден: {path}")
@@ -235,10 +305,12 @@ async def run_check(
     settings: Settings,
     analyzer: Analyzer | None = None,
     lookup: HelpLookup | None = None,
+    only_code: str | None = None,
 ) -> CheckResult:
     """Проверяет код текстом (code) или файл/папку выгрузки (path).
 
     lookup — справка платформы для уровня 2; без неё проверяется только BSL LS.
+    only_code — показать все диагностики с этим кодом, включая свёрнутые замечания.
     """
     has_code = bool(code and code.strip())
     has_path = bool(path and path.strip())
@@ -248,5 +320,5 @@ async def run_check(
         )
     analyzer = analyzer or bsl_ls.analyze
     if has_code:
-        return await _check_text(code or "", project, settings, analyzer, lookup)
-    return await _check_path(path or "", project, settings, analyzer, lookup)
+        return await _check_text(code or "", project, settings, analyzer, lookup, only_code)
+    return await _check_path(path or "", project, settings, analyzer, lookup, only_code)

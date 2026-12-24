@@ -25,6 +25,7 @@ def main(argv: list[str] | None = None) -> int:
     source = check.add_mutually_exclusive_group(required=True)
     source.add_argument("--code", help="текст на BSL")
     source.add_argument("--path", help="файл .bsl или папка выгрузки")
+    check.add_argument("--diagnostic", help="показать все места диагностики с этим кодом")
     check.add_argument("--project", help="имя проекта из projects.yaml")
 
     reindex = commands.add_parser("reindex", help="пересобрать индекс")
@@ -66,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
                 project=args.project,
                 settings=settings,
                 lookup=HelpService(settings),
+                only_code=args.diagnostic,
             )
         )
     except (CheckError, ProjectError, BslLsError) as error:
