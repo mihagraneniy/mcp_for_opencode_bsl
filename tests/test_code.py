@@ -1,0 +1,138 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from qdrant_client import AsyncQdrantClient
+
+from onec_mcp.code import CodeError, CodeService
+from onec_mcp.config import Settings
+
+pytestmark = pytest.mark.anyio
+
+
+def _write(root: Path, relative: str, text: str) -> None:
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8-sig")
+
+
+@pytest.fixture
+def code_settings(settings: Settings) -> Settings:
+    root = Path(settings.projects_root)
+    erp = root / "erp" / "cf"
+    _write(
+        erp,
+        "CommonModules/ОбщегоНазначения/Ext/Module.bsl",
+        "#Область ПрограммныйИнтерфейс\n\n"
+        "// Рассчитывает сумму НДС по ставке.\n"
+        "Функция СуммаНДС(Сумма, Ставка) Экспорт\n"
+        "    Возврат Сумма * Ставка / 100;\n"
+        "КонецФункции\n\n"
+        "#КонецОбласти\n",
+    )
+    _write(
+        erp,
+        "Documents/Реализация/Ext/ObjectModule.bsl",
+        "Процедура ОбработкаПроведения(Отказ, Режим)\n"
+        "    Движения.Продажи.Записывать = Истина;\n"
+        "КонецПроцедуры\n",
+    )
+    _write(
+        erp,
+        "Documents/Реализация/Forms/ФормаДокумента/Ext/Form/Module.bsl",
+        "&НаКлиенте\nПроцедура ТоварыПриИзменении(Элемент)\n"
+        "    ПересчитатьИтоги();\nКонецПроцедуры\n",
+    )
+    _write(
+        root / "erp" / "ext" / "Доработки",
+        "CommonModules/ДоработкиСервер/Ext/Module.bsl",
+        "// Печать этикеток товаров.\nПроцедура ПечатьЭтикеток() Экспорт\nКонецПроцедуры\n",
+    )
+    _write(
+        root / "bp" / "cf",
+        "CommonModules/Бухгалтерия/Ext/Module.bsl",
+        "// Расчёт НДС для бухгалтерии.\nФункция НДСБухгалтерии() Экспорт\nКонецФункции\n",
+    )
+    projects_file = Path(settings.projects_file)
+    projects_file.write_text(
+        "projects:\n"
+        "  - name: erp\n    path: erp/cf\n    extensions:\n      - erp/ext/Доработки\n"
+        "  - name: bp\n    path: bp/cf\n",
+        encoding="utf-8",
+    )
+    return settings
+
+
+@pytest.fixture
+async def service(code_settings: Settings) -> CodeService:
+    service = CodeService(code_settings, client=AsyncQdrantClient(location=":memory:"))
+    reports = await service.reindex()
+    assert [r.text() for r in reports] == [
+        "Проект erp: модулей 4, процедур и функций 4.",
+        "Проект bp: модулей 1, процедур и функций 1.",
+    ]
+    return service
+
+
+async def test_search_in_project(service: CodeService) -> None:
+    text = await service.search("сумма НДС по ставке", project="erp")
+    lines = text.splitlines()
+    assert lines[0].startswith("Код в проекте erp, найдено")
+    assert lines[1] == (
+        "1. ОбщийМодуль.ОбщегоНазначения.Модуль.СуммаНДС [программный интерфейс]"
+    )
+    assert lines[2] == "   Функция СуммаНДС(Сумма, Ставка) Экспорт"
+    assert lines[3] == "   Рассчитывает сумму НДС по ставке."
+    assert lines[4] == (
+        "   C:/1c/dumps/erp/cf/CommonModules/ОбщегоНазначения/Ext/Module.bsl:4-6"
+    )
+    assert "Бухгалтерии" not in text
+
+
+async def test_search_all_projects_and_module_filter(service: CodeService) -> None:
+    text = await service.search("НДС")
+    assert "во всех проектах" in text
+    assert "bp: ОбщийМодуль.Бухгалтерия.Модуль.НДСБухгалтерии" in text
+    assert "erp: ОбщийМодуль.ОбщегоНазначения.Модуль.СуммаНДС" in text
+
+    text = await service.search(
+        "итоги изменение товаров", project="erp", module="Документ.Реализация"
+    )
+    assert "Документ.Реализация.Форма.ФормаДокумента.МодульФормы.ТоварыПриИзменении" in text
+    assert "[&НаКлиенте]" in text
+    assert "ОбщегоНазначения" not in text
+
+    text = await service.search("этикетки", project="erp")
+    assert "[Доработки] ОбщийМодуль.ДоработкиСервер.Модуль.ПечатьЭтикеток" in text
+
+
+async def test_reindex_one_project_keeps_others(service: CodeService) -> None:
+    (report,) = await service.reindex("bp")
+    assert report.methods == 1
+    assert await service.counts() == {"erp": 4, "bp": 1}
+
+
+async def test_errors(service: CodeService, code_settings: Settings) -> None:
+    with pytest.raises(CodeError, match="пустой запрос"):
+        await service.search(" ")
+    with pytest.raises(CodeError, match="не найден"):
+        await service.search("НДС", project="нет")
+    with pytest.raises(CodeError, match="не найден"):
+        await service.reindex("нет")
+    assert "ничего не найдено" in await service.search("абракадабра", project="erp")
+
+
+async def test_not_indexed(code_settings: Settings) -> None:
+    service = CodeService(code_settings, client=AsyncQdrantClient(location=":memory:"))
+    with pytest.raises(CodeError, match="reindex code"):
+        await service.search("НДС")
+    assert await service.counts() == {"erp": 0, "bp": 0}
+
+
+async def test_no_projects(settings: Settings, tmp_path: Path) -> None:
+    empty = replace(settings, projects_file=tmp_path / "нет.yaml")
+    service = CodeService(empty, client=AsyncQdrantClient(location=":memory:"))
+    with pytest.raises(CodeError, match="проекты не настроены"):
+        await service.search("НДС")

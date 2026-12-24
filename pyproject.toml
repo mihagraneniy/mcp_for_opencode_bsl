@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "onec-mcp"
+version = "0.1.0"
+description = "MCP-сервер для разработки на 1С: проверка BSL через BSL Language Server, справка платформы, поиск по коду"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+    "mcp>=1.12,<2",
+    "pyyaml>=6",
+    "qdrant-client>=1.15,<2",
+    "snowballstemmer>=2.2",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+onec-mcp = "onec_mcp.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/onec_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "integration: нужен Java 21 и BSL LS (переменная BSL_LS_JAR)",
+    "qdrant: нужен запущенный Qdrant (переменная QDRANT_TEST_URL)",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["onec_mcp"]

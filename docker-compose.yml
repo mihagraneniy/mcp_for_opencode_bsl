@@ -1,0 +1,60 @@
+# onec-mcp: один MCP-сервер для 1С. Настройки — в .env (образец: .env.example),
+# список проектов — в projects.yaml (образец: projects.example.yaml).
+
+services:
+  onec-mcp:
+    build: .
+    image: onec-mcp:local
+    container_name: onec-mcp
+    restart: unless-stopped
+    depends_on:
+      - qdrant
+    ports:
+      # Только с этой машины
+      - "127.0.0.1:${ONEC_MCP_PORT:-8000}:8000"
+    environment:
+      PROJECTS_FILE: /app/projects.yaml
+      PROJECTS_ROOT: /projects
+      # Тот же путь на машине пользователя: сервер переводит пути агента в пути контейнера
+      HOST_PROJECTS_ROOT: ${PROJECTS_ROOT:?укажите PROJECTS_ROOT в .env}
+      BSL_LS_CONFIG: /app/config/bsl-language-server.json
+      JAVA_OPTS: ${JAVA_OPTS:--Xmx1g}
+      CHECK_TIMEOUT: ${CHECK_TIMEOUT:-180}
+      MAX_DIAGNOSTICS: ${MAX_DIAGNOSTICS:-20}
+      QDRANT_URL: http://qdrant:6333
+      PLATFORM_HELP_DIR: /platform
+      # Из пути берём номер версии платформы
+      HOST_PLATFORM_DIR: ${PLATFORM_BIN:?укажите PLATFORM_BIN в .env}
+      EMBEDDINGS_URL: ${EMBEDDINGS_URL:-}
+      EMBEDDINGS_MODEL: ${EMBEDDINGS_MODEL:-}
+      EMBEDDINGS_API_KEY: ${EMBEDDINGS_API_KEY:-}
+      EMBEDDINGS_QUERY_PREFIX: ${EMBEDDINGS_QUERY_PREFIX:-}
+      EMBEDDINGS_DOCUMENT_PREFIX: ${EMBEDDINGS_DOCUMENT_PREFIX:-}
+      MAX_RESULTS: ${MAX_RESULTS:-5}
+    volumes:
+      - ${PROJECTS_ROOT}:/projects:ro
+      - ./projects.yaml:/app/projects.yaml:ro
+      - ./config:/app/config:ro
+      # Папка bin установленной платформы: из неё читаются файлы справки *_ru.hbk
+      - type: bind
+        source: ${PLATFORM_BIN}
+        target: /platform
+        read_only: true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  qdrant:
+    image: qdrant/qdrant:v1.21.0
+    container_name: onec-mcp-qdrant
+    restart: unless-stopped
+    # Порт наружу не публикуем: Qdrant нужен только серверу
+    volumes:
+      - ./data/qdrant:/qdrant/storage
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

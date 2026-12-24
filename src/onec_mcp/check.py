@@ -1,0 +1,252 @@
+"""Инструмент check_code: проверка BSL-кода и короткий ответ для модели."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import tempfile
+from collections import Counter
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import bsl_ls
+from .bsl_ls import Diagnostic
+from .config import Settings
+from .help import HelpError
+from .platform_check import HelpLookup, PlatformReport, check_platform, global_module_exports
+from .projects import (
+    Project,
+    ProjectError,
+    load_projects,
+    resolve_project,
+    to_container_path,
+    to_host_path,
+)
+
+Analyzer = Callable[[Path, Settings], Awaitable[list[Diagnostic]]]
+
+BSL_SUFFIXES = {".bsl", ".os"}
+CODE_LABEL = "<код>"
+MAX_MESSAGE = 200
+_SECTIONS = {
+    "error": "Ошибки",
+    "warning": "Предупреждения",
+    "info": "Замечания",
+    "hint": "Подсказки",
+}
+NOT_CHECKED = (
+    "Не проверяется: методы и свойства переменных (нужен вывод типов) и объекты "
+    "конфигурации — для них скиллы 1c-bsl-validate и 1c-query-validate."
+)
+# Больше модулей в папке — проверку по справке не делаем, это слишком долго
+MAX_PLATFORM_FILES = 500
+Source = tuple[str, str]
+
+
+class CheckError(ValueError):
+    """Неверные параметры проверки."""
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    text: str
+    errors: int
+
+
+def _short(message: str) -> str:
+    return message if len(message) <= MAX_MESSAGE else message[: MAX_MESSAGE - 1] + "…"
+
+
+def format_result(
+    diagnostics: list[Diagnostic],
+    *,
+    files: int,
+    settings: Settings,
+    display: Callable[[str], str],
+    platform: PlatformReport | None = None,
+) -> CheckResult:
+    counts = Counter(d.severity for d in diagnostics)
+    errors = counts["error"]
+    lines = [
+        f"BSL LS {settings.bsl_ls_version}: файлов {files}. Ошибок: {errors}, "
+        f"предупреждений: {counts['warning']}, замечаний: {counts['info'] + counts['hint']}."
+    ]
+    if not diagnostics:
+        lines.append("Проблем не найдено.")
+    else:
+        section = None
+        for item in diagnostics[: settings.max_diagnostics]:
+            if item.severity != section:
+                section = item.severity
+                lines += ["", f"{_SECTIONS[section]}:"]
+            code = f" {item.code}" if item.code else ""
+            lines.append(
+                f"- {display(item.path)}:{item.line}:{item.column}{code} — {_short(item.message)}"
+            )
+        if len(diagnostics) > settings.max_diagnostics:
+            lines += [
+                "",
+                f"Показано {settings.max_diagnostics} из {len(diagnostics)}. "
+                "Исправьте ошибки и проверьте снова или сузьте проверку до файла.",
+            ]
+    if platform is not None:
+        lines += ["", *_platform_lines(platform, settings.max_diagnostics)]
+    lines += ["", NOT_CHECKED]
+    return CheckResult(text="\n".join(lines), errors=errors)
+
+
+def _platform_lines(report: PlatformReport, limit: int) -> list[str]:
+    if report.skipped:
+        return [f"Проверка по справке платформы пропущена: {report.note}"]
+    issues = report.issues
+    lines = [f"Платформа (по справке {report.version}): предупреждений {len(issues)}."]
+    lines += [
+        f"- {issue.label}:{issue.line}:{issue.column} — {issue.message}" for issue in issues[:limit]
+    ]
+    if len(issues) > limit:
+        lines.append(f"Показано {limit} из {len(issues)}.")
+    if issues:
+        lines.append(
+            "Проверьте имя через help_search; если это метод общего модуля, вызывайте его "
+            "через имя модуля."
+        )
+    if report.note:
+        lines.append(report.note)
+    return lines
+
+
+def _read(path: Path) -> str:
+    return path.read_text("utf-8-sig", errors="replace")
+
+
+async def _platform(
+    sources: list[Source],
+    lookup: HelpLookup | None,
+    project: Project | None,
+    *,
+    total: int | None = None,
+) -> PlatformReport | None:
+    if lookup is None:
+        return None
+    if (total if total is not None else len(sources)) > MAX_PLATFORM_FILES:
+        return PlatformReport(
+            skipped=True,
+            note=f"модулей больше {MAX_PLATFORM_FILES}, сузьте проверку до подсистемы или файла",
+        )
+    known = global_module_exports(Path(project.path)) if project is not None else set()
+    try:
+        return await check_platform(
+            sources, lookup, known=known, project_used=project is not None
+        )
+    except HelpError as error:
+        return PlatformReport(skipped=True, note=str(error))
+
+
+async def _check_text(
+    code: str,
+    project_name: str | None,
+    settings: Settings,
+    analyzer: Analyzer,
+    lookup: HelpLookup | None,
+) -> CheckResult:
+    project = _optional_project(project_name, settings) if lookup is not None else None
+    with tempfile.TemporaryDirectory(prefix="check-") as tmp:
+        module = Path(tmp) / "Module.bsl"
+        module.write_text(code, encoding="utf-8-sig")
+        diagnostics = await analyzer(Path(tmp), settings)
+    platform = await _platform([(CODE_LABEL, code)], lookup, project)
+    return format_result(
+        diagnostics, files=1, settings=settings, display=lambda _: CODE_LABEL, platform=platform
+    )
+
+
+def _optional_project(name: str | None, settings: Settings) -> Project | None:
+    """Проект для текста кода: нужен только ради глобальных общих модулей."""
+    try:
+        projects = load_projects(settings.projects_file, settings.projects_root)
+    except ProjectError:
+        if name:
+            raise
+        return None
+    return resolve_project(projects, name)
+
+
+async def _check_path(
+    path: str,
+    project_name: str | None,
+    settings: Settings,
+    analyzer: Analyzer,
+    lookup: HelpLookup | None,
+) -> CheckResult:
+    root = settings.projects_root
+    projects = load_projects(settings.projects_file, root)
+    project = resolve_project(projects, project_name)
+    target = to_container_path(
+        path, root=root, host_root=settings.host_projects_root, project=project
+    )
+
+    # Ссылки внутри выгрузки не должны уводить за пределы смонтированной папки
+    real = Path(os.path.realpath(target))
+    real_root = Path(os.path.realpath(root))
+    if real != real_root and real_root not in real.parents:
+        raise CheckError(f"Путь {path} ведёт за пределы папки с выгрузками")
+
+    def host(container_path: str) -> str:
+        return to_host_path(container_path, root=root, host_root=settings.host_projects_root)
+
+    if real.is_file():
+        if real.suffix.lower() not in BSL_SUFFIXES:
+            raise CheckError(f"Это не модуль BSL: {path}. Нужен файл .bsl или папка")
+        with tempfile.TemporaryDirectory(prefix="check-") as tmp:
+            shutil.copy2(real, Path(tmp) / real.name)
+            diagnostics = await analyzer(Path(tmp), settings)
+        shown = host(target)
+        platform = await _platform([(shown, _read(real))], lookup, project)
+        return format_result(
+            diagnostics, files=1, settings=settings, display=lambda _: shown, platform=platform
+        )
+
+    if real.is_dir():
+        modules = sorted(p for p in real.rglob("*") if p.suffix.lower() in BSL_SUFFIXES)
+        if not modules:
+            raise CheckError(f"В папке {path} нет файлов .bsl")
+        diagnostics = await analyzer(real, settings)
+
+        def display(rel: str) -> str:
+            return host(f"{target.rstrip('/')}/{rel}")
+
+        sources: list[Source] = []
+        if lookup is not None and len(modules) <= MAX_PLATFORM_FILES:
+            sources = [(display(m.relative_to(real).as_posix()), _read(m)) for m in modules]
+        platform = await _platform(sources, lookup, project, total=len(modules))
+        return format_result(
+            diagnostics, files=len(modules), settings=settings, display=display, platform=platform
+        )
+
+    raise CheckError(f"Путь не найден: {path}")
+
+
+async def run_check(
+    *,
+    code: str | None,
+    path: str | None,
+    project: str | None,
+    settings: Settings,
+    analyzer: Analyzer | None = None,
+    lookup: HelpLookup | None = None,
+) -> CheckResult:
+    """Проверяет код текстом (code) или файл/папку выгрузки (path).
+
+    lookup — справка платформы для уровня 2; без неё проверяется только BSL LS.
+    """
+    has_code = bool(code and code.strip())
+    has_path = bool(path and path.strip())
+    if has_code == has_path:
+        raise CheckError(
+            "Передайте ровно один параметр: code (текст BSL) или path (файл или папка)"
+        )
+    analyzer = analyzer or bsl_ls.analyze
+    if has_code:
+        return await _check_text(code or "", project, settings, analyzer, lookup)
+    return await _check_path(path or "", project, settings, analyzer, lookup)

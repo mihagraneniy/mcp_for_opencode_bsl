@@ -1,0 +1,10 @@
+# Скопируйте в projects.yaml и перечислите проекты.
+# Пути — относительно PROJECTS_ROOT из .env. Выгрузка: «Конфигурация → Выгрузить конфигурацию в файлы».
+
+projects:
+  - name: erp
+    path: erp/cf
+    extensions:
+      - erp/ext/МоёРасширение
+  - name: bp
+    path: bp/cf
