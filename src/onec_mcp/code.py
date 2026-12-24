@@ -11,7 +11,8 @@ from typing import Any
 
 from qdrant_client import AsyncQdrantClient, models
 
-from .bsl_modules import describe_module, iter_modules, parse_methods
+from .bsl_modules import ModuleInfo, describe_module, iter_modules, parse_methods
+from .calls import MethodLocator, find_calls, line_text
 from .config import Settings
 from .help import make_embedder
 from .projects import Project, ProjectError, load_projects, resolve_project, to_host_path
@@ -22,6 +23,12 @@ log = logging.getLogger(__name__)
 _CHUNK = 1000
 _UUID_NAMESPACE = uuid.UUID("0b5c3f6e-8f43-4a8f-9d55-3c0de5ea2c11")
 _KEYWORD_FIELDS = ("project", "module_keys")
+_CALL_FIELDS = ("project", "callee")
+# Сколько мест вызова одного имени читаем из индекса за раз
+_CALLS_SCAN = 5000
+_CALLS_NOTE = (
+    "Не видны вызовы по строке (ВыполнитьМетодКонфигурации, Вычислить) и подписки на события."
+)
 
 
 class CodeError(Exception):
@@ -33,17 +40,20 @@ class CodeReport:
     project: str
     modules: int
     methods: int
+    calls: int = 0
 
     def text(self) -> str:
-        return f"Проект {self.project}: модулей {self.modules}, процедур и функций {self.methods}."
+        return (
+            f"Проект {self.project}: модулей {self.modules}, процедур и функций {self.methods}, "
+            f"мест вызова {self.calls}."
+        )
 
 
-def _documents(project: Project) -> Iterator[list[Document]]:
-    """Документы проекта пачками: основная выгрузка и расширения."""
+def _modules(project: Project) -> Iterator[tuple[Path, str, ModuleInfo, str]]:
+    """(путь, подпись модуля, сведения о модуле, текст) — основная выгрузка и расширения."""
     roots = [(Path(project.path), "")] + [
         (Path(extension), Path(extension).name) for extension in project.extensions
     ]
-    chunk: list[Document] = []
     for root, extension in roots:
         if not root.is_dir():
             log.warning("нет папки выгрузки %s", root)
@@ -56,33 +66,75 @@ def _documents(project: Project) -> Iterator[list[Document]]:
                 log.warning("не прочитан %s: %s", path, error)
                 continue
             title = f"[{extension}] {info.title}" if extension else info.title
-            for method in parse_methods(text):
-                payload: dict[str, Any] = {
-                    "project": project.name,
-                    "path": path.as_posix(),
-                    "line": method.line,
-                    "end_line": method.end_line,
-                    "name": method.name,
-                    "signature": method.signature,
-                    "comment": method.comment[:500],
-                    "module": title,
-                    "module_keys": sorted({normalize(k) for k in info.keys}),
-                    "export": method.export,
-                    "api": method.api,
-                    "region": method.region,
-                    "annotation": method.annotation,
-                }
-                bm25 = (
-                    f"{method.name} {method.name} {info.title} {method.comment} "
-                    f"{method.region} {method.body}"
-                )
-                embed = f"{info.title}.{method.name}. {method.comment[:500]}".strip()
-                key = f"{project.name}:{path.as_posix()}:{method.line}"
-                point_id = str(uuid.uuid5(_UUID_NAMESPACE, key))
-                chunk.append(Document(id=point_id, text=bm25, embed_text=embed, payload=payload))
-                if len(chunk) >= _CHUNK:
-                    yield chunk
-                    chunk = []
+            yield path, title, info, text
+
+
+def _documents(project: Project, names: set[str] | None = None) -> Iterator[list[Document]]:
+    """Процедуры проекта пачками; names собирает их имена (в нижнем регистре)."""
+    chunk: list[Document] = []
+    for path, title, info, text in _modules(project):
+        for method in parse_methods(text):
+            if names is not None:
+                names.add(method.name.lower())
+            payload: dict[str, Any] = {
+                "project": project.name,
+                "path": path.as_posix(),
+                "line": method.line,
+                "end_line": method.end_line,
+                "name": method.name,
+                "signature": method.signature,
+                "comment": method.comment[:500],
+                "module": title,
+                "module_keys": sorted({normalize(k) for k in info.keys}),
+                "export": method.export,
+                "api": method.api,
+                "region": method.region,
+                "annotation": method.annotation,
+            }
+            bm25 = (
+                f"{method.name} {method.name} {info.title} {method.comment} "
+                f"{method.region} {method.body}"
+            )
+            embed = f"{info.title}.{method.name}. {method.comment[:500]}".strip()
+            key = f"{project.name}:{path.as_posix()}:{method.line}"
+            point_id = str(uuid.uuid5(_UUID_NAMESPACE, key))
+            chunk.append(Document(id=point_id, text=bm25, embed_text=embed, payload=payload))
+            if len(chunk) >= _CHUNK:
+                yield chunk
+                chunk = []
+    if chunk:
+        yield chunk
+
+
+def _call_documents(project: Project, names: set[str]) -> Iterator[list[Document]]:
+    """Места вызова процедур проекта пачками: только имена, объявленные в проекте."""
+    chunk: list[Document] = []
+    for path, title, info, text in _modules(project):
+        calls = find_calls(text, names)
+        if not calls:
+            continue
+        locator = MethodLocator(parse_methods(text, body_limit=0))
+        lines = text.split("\n")
+        keys = sorted({normalize(k) for k in info.keys})
+        for call in calls:
+            payload: dict[str, Any] = {
+                "project": project.name,
+                "callee": call.name.lower(),
+                "name": call.name,
+                "qualifier": call.qualifier,
+                "module": title,
+                "module_keys": keys,
+                "method": locator.at(call.line),
+                "path": path.as_posix(),
+                "line": call.line,
+                "text": line_text(lines, call.line),
+            }
+            key = f"{project.name}:{path.as_posix()}:{call.line}:{call.column}"
+            point_id = str(uuid.uuid5(_UUID_NAMESPACE, key))
+            chunk.append(Document(id=point_id, text=call.name, embed_text="", payload=payload))
+            if len(chunk) >= _CHUNK:
+                yield chunk
+                chunk = []
     if chunk:
         yield chunk
 
@@ -99,6 +151,7 @@ class CodeService:
         self._client = client
         self._embedder = embedder if embedder is not None else make_embedder(settings)
         self._index: SearchIndex | None = None
+        self._calls: SearchIndex | None = None
 
     @property
     def index(self) -> SearchIndex:
@@ -106,6 +159,14 @@ class CodeService:
             client = self._client or make_client(self.settings.qdrant_url)
             self._index = SearchIndex(client, self.settings.code_collection, self._embedder)
         return self._index
+
+    @property
+    def calls(self) -> SearchIndex:
+        """Индекс мест вызова: точный поиск по имени, без эмбеддингов."""
+        if self._calls is None:
+            client = self._client or self.index.client
+            self._calls = SearchIndex(client, self.settings.calls_collection, None)
+        return self._calls
 
     def _projects(self) -> dict[str, Project]:
         try:
@@ -127,21 +188,84 @@ class CodeService:
         else:
             selected = list(projects.values())
             await self._call(self.index.drop())
+            await self._call(self.calls.drop())
         reports = []
         for project in selected:
             modules: set[str] = set()
+            names: set[str] = set()
 
-            def chunks(project: Project = project, modules: set[str] = modules):
-                for chunk in _documents(project):
+            def chunks(
+                project: Project = project, modules: set[str] = modules, names: set[str] = names
+            ):
+                for chunk in _documents(project, names):
                     modules.update(d.payload["path"] for d in chunk)
                     yield chunk
 
             count = await self._call(
                 self.index.add_part(("project", project.name), chunks(), _KEYWORD_FIELDS)
             )
-            reports.append(CodeReport(project.name, len(modules), count))
-            log.info("%s: %d процедур", project.name, count)
+            calls = await self._call(
+                self.calls.add_part(
+                    ("project", project.name), _call_documents(project, names), _CALL_FIELDS
+                )
+            )
+            reports.append(CodeReport(project.name, len(modules), count, calls))
+            log.info("%s: %d процедур, %d мест вызова", project.name, count, calls)
         return reports
+
+    async def callers(
+        self, method: str, module: str | None = None, project: str | None = None
+    ) -> str:
+        """Где вызывается процедура или функция конфигурации."""
+        method, module = method.strip(), (module or "").strip()
+        if not method:
+            raise CodeError("укажите имя процедуры или функции")
+        if "." in method and not module:
+            module, method = method.rsplit(".", 1)
+        projects = self._projects()
+        try:
+            selected = resolve_project(projects, project)
+        except ProjectError as error:
+            raise CodeError(str(error)) from error
+        hits = await self._call(self.calls.find("callee", method.lower(), limit=_CALLS_SCAN))
+        if selected is not None:
+            hits = [h for h in hits if h.get("project") == selected.name]
+        if module:
+            own = normalize(module)
+            last = normalize(module.split(".")[-1])
+            hits = [
+                h
+                for h in hits
+                if h.get("qualifier") == last
+                or (h.get("qualifier") == "" and own in h.get("module_keys", []))
+            ]
+        hits.sort(key=lambda h: (h.get("project", ""), h.get("path", ""), h.get("line", 0)))
+        target = f"{module}.{method}" if module else method
+        scope = f"в проекте {selected.name}" if selected else "во всех проектах"
+        if not hits:
+            return f"Вызовов {target} {scope} не найдено. {_CALLS_NOTE}"
+        limit = self.settings.max_results * 4
+        lines = [f"Вызовы {target} {scope}: найдено {len(hits)}, показано {min(limit, len(hits))}."]
+        for number, hit in enumerate(hits[:limit], 1):
+            where_text = to_host_path(
+                hit.get("path", ""),
+                root=self.settings.projects_root,
+                host_root=self.settings.host_projects_root,
+            )
+            prefix = f"{hit.get('project')}: " if selected is None else ""
+            caller = hit.get("method") or "тело модуля"
+            module_title = hit.get("module", "")
+            lines.append(f"{number}. {prefix}{module_title} → {caller}: {hit.get('text', '')}")
+            lines.append(f"   {where_text}:{hit.get('line')}")
+        if len(hits) > limit:
+            lines.append("Остальные не показаны: уточните module или project.")
+        if not module and len({h.get("qualifier") for h in hits}) > 1:
+            lines.append(
+                "Имя вызывается у разных объектов: укажите module, чтобы оставить вызовы "
+                "одного модуля."
+            )
+        lines.append(_CALLS_NOTE)
+        return "\n".join(lines)
 
     async def search(
         self, query: str, project: str | None = None, module: str | None = None

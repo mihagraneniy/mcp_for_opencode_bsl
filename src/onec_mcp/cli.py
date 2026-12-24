@@ -46,6 +46,11 @@ def main(argv: list[str] | None = None) -> int:
     code_search.add_argument("--project")
     code_search.add_argument("--module")
 
+    callers = commands.add_parser("callers", help="где вызывается процедура или функция")
+    callers.add_argument("method", help="Имя или Модуль.Имя")
+    callers.add_argument("--module")
+    callers.add_argument("--project")
+
     args = parser.parse_args(argv)
     settings = Settings.from_env()
 
@@ -55,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
         build_server(settings).run(transport="streamable-http")
         return 0
 
-    if args.command in ("reindex", "help-search", "help-get", "code-search"):
+    if args.command in ("reindex", "help-search", "help-get", "code-search", "callers"):
         logging.basicConfig(level=logging.INFO, format="%(message)s")
         return asyncio.run(_help_command(args, settings))
 
@@ -86,6 +91,8 @@ async def _help_command(args: argparse.Namespace, settings: Settings) -> int:
                 print(code_report.text())
         elif args.command == "code-search":
             print(await code.search(args.query, args.project, args.module))
+        elif args.command == "callers":
+            print(await code.callers(args.method, args.module, args.project))
         elif args.command == "reindex":
             report = await service.reindex(args.dir)
             print(report.text())

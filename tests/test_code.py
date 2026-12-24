@@ -37,6 +37,8 @@ def code_settings(settings: Settings) -> Settings:
         "Documents/Реализация/Ext/ObjectModule.bsl",
         "Процедура ОбработкаПроведения(Отказ, Режим)\n"
         "    Движения.Продажи.Записывать = Истина;\n"
+        "    // СуммаНДС(1, 2)\n"
+        "    Сумма = ОбщегоНазначения.СуммаНДС(100, 20);\n"
         "КонецПроцедуры\n",
     )
     _write(
@@ -48,7 +50,8 @@ def code_settings(settings: Settings) -> Settings:
     _write(
         root / "erp" / "ext" / "Доработки",
         "CommonModules/ДоработкиСервер/Ext/Module.bsl",
-        "// Печать этикеток товаров.\nПроцедура ПечатьЭтикеток() Экспорт\nКонецПроцедуры\n",
+        "// Печать этикеток товаров.\nПроцедура ПечатьЭтикеток() Экспорт\n"
+        "    Итог = СуммаНДС(1, 2);\nКонецПроцедуры\n",
     )
     _write(
         root / "bp" / "cf",
@@ -70,8 +73,8 @@ async def service(code_settings: Settings) -> CodeService:
     service = CodeService(code_settings, client=AsyncQdrantClient(location=":memory:"))
     reports = await service.reindex()
     assert [r.text() for r in reports] == [
-        "Проект erp: модулей 4, процедур и функций 4.",
-        "Проект bp: модулей 1, процедур и функций 1.",
+        "Проект erp: модулей 4, процедур и функций 4, мест вызова 2.",
+        "Проект bp: модулей 1, процедур и функций 1, мест вызова 0.",
     ]
     return service
 
@@ -108,6 +111,37 @@ async def test_search_all_projects_and_module_filter(service: CodeService) -> No
     assert "[Доработки] ОбщийМодуль.ДоработкиСервер.Модуль.ПечатьЭтикеток" in text
 
 
+async def test_callers_of_common_module_method(service: CodeService) -> None:
+    text = await service.callers("ОбщегоНазначения.СуммаНДС", project="erp")
+    assert text.splitlines()[:3] == [
+        "Вызовы ОбщегоНазначения.СуммаНДС в проекте erp: найдено 1, показано 1.",
+        "1. Документ.Реализация.МодульОбъекта → ОбработкаПроведения: "
+        "Сумма = ОбщегоНазначения.СуммаНДС(100, 20);",
+        "   C:/1c/dumps/erp/cf/Documents/Реализация/Ext/ObjectModule.bsl:4",
+    ]
+    # Модуль можно передать отдельно и полным именем
+    same = await service.callers("СуммаНДС", module="ОбщийМодуль.ОбщегоНазначения")
+    assert "найдено 1" in same and "ПечатьЭтикеток" not in same
+
+
+async def test_callers_by_name_everywhere(service: CodeService) -> None:
+    text = await service.callers("суммандс")
+    assert "во всех проектах: найдено 2" in text
+    assert (
+        "2. erp: [Доработки] ОбщийМодуль.ДоработкиСервер.Модуль → ПечатьЭтикеток: "
+        "Итог = СуммаНДС(1, 2);"
+    ) in text
+    assert "укажите module" in text
+    assert "Не видны вызовы по строке" in text
+
+
+async def test_callers_not_found(service: CodeService) -> None:
+    text = await service.callers("ПечатьЭтикеток", project="erp")
+    assert text.startswith("Вызовов ПечатьЭтикеток в проекте erp не найдено.")
+    with pytest.raises(CodeError, match="укажите имя"):
+        await service.callers(" ")
+
+
 async def test_reindex_one_project_keeps_others(service: CodeService) -> None:
     (report,) = await service.reindex("bp")
     assert report.methods == 1
@@ -128,6 +162,8 @@ async def test_not_indexed(code_settings: Settings) -> None:
     service = CodeService(code_settings, client=AsyncQdrantClient(location=":memory:"))
     with pytest.raises(CodeError, match="reindex code"):
         await service.search("НДС")
+    with pytest.raises(CodeError, match="reindex code"):
+        await service.callers("СуммаНДС")
     assert await service.counts() == {"erp": 0, "bp": 0}
 
 

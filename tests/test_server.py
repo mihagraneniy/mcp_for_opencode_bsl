@@ -32,6 +32,7 @@ async def test_tools_over_mcp(settings: Settings, monkeypatch: pytest.MonkeyPatc
             "help_search",
             "help_get",
             "code_search",
+            "find_callers",
         }
         assert all(tool.annotations.readOnlyHint is True for tool in tools.values())
         assert set(tools["help_get"].inputSchema["required"]) == {"type"}
@@ -52,6 +53,8 @@ async def test_tools_over_mcp(settings: Settings, monkeypatch: pytest.MonkeyPatc
         assert "reindex help" in _text(result)
 
         result = await client.call_tool("code_search", {"query": "НДС"})
+        assert "reindex code" in _text(result)
+        result = await client.call_tool("find_callers", {"method": "ОбщегоНазначения.СуммаНДС"})
         assert "reindex code" in _text(result)
         result = await client.call_tool("list_projects", {})
         assert "не проиндексирован" in _text(result)

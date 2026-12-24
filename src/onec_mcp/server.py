@@ -19,7 +19,8 @@ from .v8std import SEARCH_TYPES, V8stdClient, V8stdError, V8stdService
 INSTRUCTIONS = (
     "Сервер для разработки на 1С. После каждой правки модуля BSL вызывай check_code "
     "и исправляй ошибки, пока их не останется. Не уверен в методе или типе платформы — "
-    "проверь его через help_search или help_get."
+    "проверь его через help_search или help_get. Перед изменением экспортного метода "
+    "найди его вызовы через find_callers."
 )
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
@@ -140,6 +141,31 @@ def build_server(
     ) -> str:
         try:
             return await code_service.search(query, project, module)
+        except CodeError as error:
+            return f"Ошибка: {error}"
+
+    @mcp.tool(
+        name="find_callers",
+        description=(
+            "Где вызывается процедура или функция конфигурации: модуль, вызывающая процедура, "
+            "строка кода и путь:строка. Нужно перед изменением сигнатуры или поведения метода."
+        ),
+        annotations=READ_ONLY,
+        structured_output=False,
+    )
+    async def find_callers(
+        method: Annotated[
+            str,
+            Field(description="Имя метода или Модуль.Метод: ОбщегоНазначения.ПолучитьДанные"),
+        ],
+        module: Annotated[
+            str | None,
+            Field(description="Модуль метода, если не указан в method: ОбщегоНазначения"),
+        ] = None,
+        project: Annotated[str | None, Field(description="Имя проекта из list_projects")] = None,
+    ) -> str:
+        try:
+            return await code_service.callers(method, module, project)
         except CodeError as error:
             return f"Ошибка: {error}"
 
