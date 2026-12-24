@@ -23,6 +23,8 @@ MCP-сервер для разработки на 1С:Предприятие 8.3
 
 ## Запуск
 
+Установка через агента opencode — по шагам из [INSTALL.md](INSTALL.md). Вручную:
+
 Нужны Docker и Docker Compose v2.
 
 ```powershell
