@@ -10,8 +10,8 @@ from pathlib import Path
 
 from .bsl_ls import BslLsError
 from .check import CheckError, run_check
-from .config import Settings
 from .code import CodeError, CodeService
+from .config import Settings
 from .help import HelpError, HelpService
 from .projects import ProjectError
 

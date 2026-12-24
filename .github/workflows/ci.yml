@@ -16,7 +16,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - run: pip install -e ".[dev]"
+      # Плагин выводит упавшие тесты аннотациями: их видно без доступа к логам
+      - run: pip install -e ".[dev]" pytest-github-actions-annotate-failures
       - name: Линтер
         run: ruff check --output-format=github .
       - name: Модульные тесты
