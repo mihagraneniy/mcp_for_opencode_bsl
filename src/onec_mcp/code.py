@@ -321,7 +321,7 @@ class CodeService:
         truncated = len(hits) >= _CALLS_SCAN
         indirect: list[dict[str, Any]] = []
         if module:
-            in_scope = [selected] if selected is not None else projects
+            in_scope = [selected] if selected is not None else list(projects.values())
             hits, indirect = _split_by_module(hits, module, _common_modules(in_scope))
         hits.sort(key=_call_order)
         indirect.sort(key=_call_order)
