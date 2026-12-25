@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from dump_fixture import write_dump
 
 from onec_mcp.check import run_check
 from onec_mcp.config import Settings
@@ -58,3 +59,25 @@ async def test_directory_of_dump(real_settings: Settings) -> None:
     print(result.text)
     assert result.errors >= 1
     assert "C:/1c/dumps/erp/cf/CommonModules/Т/Ext/Module.bsl:" in result.text
+
+
+async def test_object_module_knows_its_type(real_settings: Settings) -> None:
+    # Присваивание реквизиту в модуле объекта — не неиспользуемая переменная (M-1)
+    write_dump(Path(real_settings.projects_root) / "erp" / "cf")
+    result = await run_check(
+        code=None, path="Documents/Заказ/Ext/ObjectModule.bsl", project="erp",
+        settings=real_settings, only_code="UnusedLocalVariable",
+    )
+    print(result.text)
+    assert "Контекст: проверено вместе с Configuration.xml" in result.text
+    assert "Диагностик с кодом UnusedLocalVariable нет." in result.text
+
+
+async def test_common_module_keeps_unused_variable(real_settings: Settings) -> None:
+    write_dump(Path(real_settings.projects_root) / "erp" / "cf")
+    result = await run_check(
+        code=None, path="CommonModules/Общий/Ext/Module.bsl", project="erp",
+        settings=real_settings, only_code="UnusedLocalVariable",
+    )
+    print(result.text)
+    assert "Module.bsl:2:" in result.text

@@ -115,27 +115,35 @@ docker compose exec onec-mcp onec-mcp reindex code
 
 ## 6. Подключи к opencode
 
-Добавь сервер в `opencode.json`: в проекте пользователя или в общем файле
-`~/.config/opencode/opencode.json` — спроси, куда. Если в файле уже есть раздел `mcp`,
-добавь запись в него, не трогая остальные. Образец — `opencode.example.json`:
+Добавь сервер в `opencode.json` (или `opencode.jsonc`): в проекте пользователя или в общем
+файле `~/.config/opencode/opencode.json` — спроси, куда. Формат OpenCode V2: серверы лежат в
+`mcp.servers`. Если там уже есть записи, добавь `onec` рядом, не трогая остальные. Если проект
+собран из open_code_skills, запись `onec` в его `opencode.jsonc` уже есть — ничего не добавляй.
+Образец — `opencode.example.json`:
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
-    "onec": {
-      "type": "remote",
-      "url": "http://127.0.0.1:8000/mcp",
-      "enabled": true,
-      "timeout": 300000
+    "servers": {
+      "onec": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8000/mcp",
+        "codemode": false,
+        "timeout": { "execution": 300000 }
+      }
     }
   }
 }
 ```
 
+- `codemode: false` — инструменты видны модели напрямую, под именами `onec_check_code` и т.д.;
+- `timeout` — объект, `execution` в миллисекундах: проверка большой папки идёт минутами;
+- выключить запись, не удаляя: `"disabled": true` (поля `enabled` в V2 нет).
+
 Если раньше v8std был подключён отдельной записью (например `http://127.0.0.1:18766/mcp`),
-предложи пользователю выключить её: его инструменты теперь приходят через `onec`, и
-дубли сбивают модель. Отдельно запущенный контейнер v8std можно остановить — порты не
+предложи пользователю выключить её через `"disabled": true`: его инструменты теперь приходят
+через `onec`, и дубли сбивают модель. Отдельно запущенный контейнер v8std можно остановить — порты не
 конфликтуют, но он больше не нужен.
 
 ## 7. Проверь, что всё работает
@@ -150,7 +158,7 @@ $body = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersio
 Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/mcp -ContentType "application/json" -Headers @{Accept = "application/json, text/event-stream"} -Body $body | ConvertTo-Json -Depth 5
 ```
 
-Ожидаемо: страница справки с синтаксисом; у `check` — раздел «Ошибки:»; у `code-search` —
+Ожидаемо: страница справки с синтаксисом; у `check` — раздел «Синтаксис — модуль не скомпилируется»; у `code-search` —
 список процедур с путями; ответ `initialize` содержит `"onec-mcp"`.
 
 Затем попроси пользователя перезапустить opencode и вызови инструменты: `list_projects`

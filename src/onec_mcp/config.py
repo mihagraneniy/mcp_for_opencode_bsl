@@ -17,6 +17,9 @@ def _int(name: str, default: int) -> int:
 
 
 SEVERITY_LEVELS = ("error", "warning", "info", "hint")
+# UnknownMember: много ложных «метод не известен», их ловит проверка по справке.
+# StyleElementConstructors: шрифт или цвет в коде — стиль, а не поломка модуля
+DEFAULT_OVERRIDES = "UnknownMember=info;StyleElementConstructors=info"
 
 
 def parse_overrides(text: str) -> tuple[tuple[str, str], ...]:
@@ -58,7 +61,7 @@ class Settings:
     max_diagnostics: int = 20
     # Переназначение уровней диагностик BSL LS: UnknownMember даёт много ложных
     # «метод не известен», а неизвестные методы платформы ловит проверка по справке
-    severity_overrides: tuple[tuple[str, str], ...] = (("UnknownMember", "info"),)
+    severity_overrides: tuple[tuple[str, str], ...] = parse_overrides(DEFAULT_OVERRIDES)
     # Qdrant: адрес (":memory:" — в памяти процесса, для тестов) и коллекция справки
     qdrant_url: str = "http://localhost:6333"
     help_collection: str = "onec_help"
@@ -102,7 +105,7 @@ class Settings:
             check_timeout=_int("CHECK_TIMEOUT", 180),
             max_diagnostics=_int("MAX_DIAGNOSTICS", 20),
             severity_overrides=parse_overrides(
-                os.environ.get("SEVERITY_OVERRIDES", "UnknownMember=info")
+                os.environ.get("SEVERITY_OVERRIDES", DEFAULT_OVERRIDES)
             ),
             qdrant_url=_env("QDRANT_URL", "http://localhost:6333"),
             help_collection=_env("HELP_COLLECTION", "onec_help"),
