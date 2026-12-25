@@ -84,7 +84,7 @@ jobs:
           code=${PIPESTATUS[0]}
           set -e
           test "$code" -eq 1
-          grep -q "Ошибки:" out.txt
+          grep -qE "Синтаксис — модуль не скомпилируется:|Уровень BSL LS «ошибка»:" out.txt
       - name: MCP-сервер отвечает на initialize
         run: |
           docker run -d --name mcp -p 127.0.0.1:8000:8000 onec-mcp:ci
