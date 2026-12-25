@@ -42,3 +42,19 @@ def test_method_locator_and_line_text() -> None:
     assert line_text(lines, 7) == "Результат = ОбщегоНазначения.Значение(Данные);"
     assert line_text(["x" * 300], 1).endswith("…")
     assert line_text(lines, 99) == ""
+
+
+def test_owner_chain() -> None:
+    # M-12: вся цепочка перед методом, чтобы Справочники.X и Документы.X различались
+    text = (
+        "Справочники.Товары.Удалить(1);\nДокументы.Товары.Удалить(1);\n"
+        "Получить().Товары.Удалить(1);\nУдалить(1);\n"
+    )
+    calls = [(c.qualifier, c.owner) for c in find_calls(text)]
+    assert calls == [
+        ("товары", "справочники.товары"),
+        ("товары", "документы.товары"),
+        ("", ""),
+        (EXPRESSION, EXPRESSION),
+        ("", ""),
+    ]

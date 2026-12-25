@@ -210,7 +210,9 @@ def check_module(label: str, text: str, *, object_module: bool = False) -> list[
                     add(
                         block.except_line,
                         "tx.rollback-not-logged",
-                        "откат не записывается в журнал регистрации",
+                        "откат не записывается в журнал регистрации (запись через свой "
+                        "общий модуль, например Модуль.Метод(...), не распознаётся: если она "
+                        "есть, замечание ложное)",
                     )
             first_read = next((n for n in in_try if lines[n].method_calls(_READ)), None)
             lock = next((n for n in in_try if lines[n].method_calls(_LOCK)), None)

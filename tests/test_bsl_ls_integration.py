@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from dump_fixture import write_dump
+from dump_fixture import ASSIGN, write_dump
 
 from onec_mcp.check import run_check
 from onec_mcp.config import Settings
@@ -80,4 +80,42 @@ async def test_common_module_keeps_unused_variable(real_settings: Settings) -> N
         settings=real_settings, only_code="UnusedLocalVariable",
     )
     print(result.text)
-    assert "Module.bsl:2:" in result.text
+    assert "Module.bsl стр. 2" in result.text
+
+
+QUERY = (
+    "Процедура Заполнить() Экспорт\n"
+    "\tЗапрос = Новый Запрос(\"ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Номенклатура КАК Т\");\n"
+    "\tЗапрос.Выполнить();\n"
+    "КонецПроцедуры\n"
+)
+
+
+async def test_partial_context_has_no_missing_table(real_settings: Settings) -> None:
+    # M-13: в составе только документ — таблица справочника «не существует», это ложь
+    root = write_dump(Path(real_settings.projects_root) / "erp" / "cf")
+    (root / "Documents/Заказ/Ext/ObjectModule.bsl").write_text(QUERY, encoding="utf-8-sig")
+    result = await run_check(
+        code=None, path="Documents/Заказ/Ext/ObjectModule.bsl", project="erp",
+        settings=real_settings, only_code="QueryToMissingMetadata",
+    )
+    print(result.text)
+    assert "Диагностик с кодом QueryToMissingMetadata нет." in result.text
+
+
+async def test_code_text_with_module_kind(real_settings: Settings) -> None:
+    # M-2: модуль объекта и формы не проверяются на UnusedLocalVariable, общий — да
+    for kind in ("объект", "форма"):
+        result = await run_check(
+            code=ASSIGN, path=None, project=None, settings=real_settings, module=kind,
+            only_code="UnusedLocalVariable",
+        )
+        print(result.text)
+        assert "Диагностик с кодом UnusedLocalVariable нет." in result.text, kind
+    for kind in ("общий", None):
+        result = await run_check(
+            code=ASSIGN, path=None, project=None, settings=real_settings, module=kind,
+            only_code="UnusedLocalVariable",
+        )
+        print(result.text)
+        assert "<код> стр. 2" in result.text, kind

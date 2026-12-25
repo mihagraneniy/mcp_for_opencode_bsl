@@ -11,8 +11,8 @@ from typing import Any
 
 from qdrant_client import AsyncQdrantClient, models
 
-from .bsl_modules import ModuleInfo, describe_module, iter_modules, parse_methods
-from .calls import MethodLocator, find_calls, line_text
+from .bsl_modules import KINDS, ModuleInfo, describe_module, iter_modules, parse_methods
+from .calls import EXPRESSION, MethodLocator, find_calls, line_text
 from .config import Settings
 from .help import make_embedder
 from .projects import Project, ProjectError, load_projects, resolve_project, to_host_path
@@ -29,6 +29,92 @@ _CALLS_SCAN = 5000
 _CALLS_NOTE = (
     "Не видны вызовы по строке (ВыполнитьМетодКонфигурации, Вычислить) и подписки на события."
 )
+# Менеджеры объектов в коде: Справочники.X, Документы.X… Английское имя менеджера совпадает
+# с именем папки выгрузки (Catalogs, Documents…)
+_MANAGERS_RU = {
+    "AccountingRegisters": "РегистрыБухгалтерии",
+    "AccumulationRegisters": "РегистрыНакопления",
+    "BusinessProcesses": "БизнесПроцессы",
+    "CalculationRegisters": "РегистрыРасчета",
+    "Catalogs": "Справочники",
+    "ChartsOfAccounts": "ПланыСчетов",
+    "ChartsOfCalculationTypes": "ПланыВидовРасчета",
+    "ChartsOfCharacteristicTypes": "ПланыВидовХарактеристик",
+    "Constants": "Константы",
+    "DataProcessors": "Обработки",
+    "DocumentJournals": "ЖурналыДокументов",
+    "Documents": "Документы",
+    "Enums": "Перечисления",
+    "ExchangePlans": "ПланыОбмена",
+    "InformationRegisters": "РегистрыСведений",
+    "Reports": "Отчеты",
+    "Tasks": "Задачи",
+}
+
+
+def _kind_folder(word: str) -> str | None:
+    """Папка выгрузки по виду объекта: Справочник, Catalog, Справочники, Catalogs."""
+    key = normalize(word)
+    for folder, (kind_ru, kind_en) in KINDS.items():
+        names = {kind_ru, kind_en, folder, _MANAGERS_RU.get(folder, "")}
+        if key in {normalize(name) for name in names if name}:
+            return folder
+    return None
+
+
+def _manager_owners(folder: str, name: str) -> set[str]:
+    """Как в коде пишут менеджер объекта: «справочники.товары», «catalogs.товары»."""
+    owners = {normalize(f"{folder}.{name}")}
+    if folder in _MANAGERS_RU:
+        owners.add(normalize(f"{_MANAGERS_RU[folder]}.{name}"))
+    return owners
+
+
+def _common_modules(projects: list[Project]) -> set[str]:
+    """Имена общих модулей проектов (в нижнем регистре): Имя.Метод( у них — не переменная."""
+    names: set[str] = set()
+    for project in projects:
+        for root in [project.path, *project.extensions]:
+            folder = Path(root) / "CommonModules"
+            if folder.is_dir():
+                names |= {normalize(xml.stem) for xml in folder.glob("*.xml")}
+    return names
+
+
+def _call_order(hit: dict[str, Any]) -> tuple[str, str, int]:
+    return (hit.get("project", ""), hit.get("path", ""), hit.get("line", 0))
+
+
+def _split_by_module(
+    hits: list[dict[str, Any]], module: str, common: set[str]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Вызовы модуля module и вызовы через переменную или выражение (модуль не известен).
+
+    module — «Справочник.Товары», «Справочники.Товары», «ОбщегоНазначения» или «Товары».
+    С видом объекта сравнивается вся цепочка перед методом, поэтому Справочники.X и
+    Документы.X не путаются. Вызовы других модулей и менеджеров отбрасываются.
+    """
+    parts = [part for part in module.split(".") if part]
+    folder = _kind_folder(parts[0]) if len(parts) >= 2 else None
+    name = normalize(parts[1] if folder else parts[-1])
+    # Ключ модуля в индексе — по единственному числу: «справочник.товары»
+    own = normalize(f"{KINDS[folder][0]}.{parts[1]}" if folder else module)
+    # У общего модуля менеджера нет: вызов пишут как Модуль.Метод(
+    owners = _manager_owners(folder, name) if folder in _MANAGERS_RU else {name}
+    matched: list[dict[str, Any]] = []
+    indirect: list[dict[str, Any]] = []
+    for hit in hits:
+        qualifier = hit.get("qualifier", "")
+        # В старом индексе нет owner: сравниваем последнее имя, как раньше
+        owner = hit.get("owner", qualifier)
+        if qualifier == "":
+            if own in hit.get("module_keys", []):
+                matched.append(hit)
+        elif owner in owners or ("owner" not in hit and qualifier == name):
+            matched.append(hit)
+        elif owner == EXPRESSION or ("." not in owner and owner not in common):
+            indirect.append(hit)
+    return matched, indirect
 
 
 class CodeError(Exception):
@@ -122,6 +208,7 @@ def _call_documents(project: Project, names: set[str]) -> Iterator[list[Document
                 "callee": call.name.lower(),
                 "name": call.name,
                 "qualifier": call.qualifier,
+                "owner": normalize(call.owner),
                 "module": title,
                 "module_keys": keys,
                 "method": locator.at(call.line),
@@ -227,26 +314,54 @@ class CodeService:
             selected = resolve_project(projects, project)
         except ProjectError as error:
             raise CodeError(str(error)) from error
-        hits = await self._call(self.calls.find("callee", method.lower(), limit=_CALLS_SCAN))
-        if selected is not None:
-            hits = [h for h in hits if h.get("project") == selected.name]
+        also = {"project": selected.name} if selected is not None else None
+        hits = await self._call(
+            self.calls.find("callee", method.lower(), limit=_CALLS_SCAN, also=also)
+        )
+        truncated = len(hits) >= _CALLS_SCAN
+        indirect: list[dict[str, Any]] = []
         if module:
-            own = normalize(module)
-            last = normalize(module.split(".")[-1])
-            hits = [
-                h
-                for h in hits
-                if h.get("qualifier") == last
-                or (h.get("qualifier") == "" and own in h.get("module_keys", []))
-            ]
-        hits.sort(key=lambda h: (h.get("project", ""), h.get("path", ""), h.get("line", 0)))
+            in_scope = [selected] if selected is not None else projects
+            hits, indirect = _split_by_module(hits, module, _common_modules(in_scope))
+        hits.sort(key=_call_order)
+        indirect.sort(key=_call_order)
         target = f"{module}.{method}" if module else method
         scope = f"в проекте {selected.name}" if selected else "во всех проектах"
-        if not hits:
+        if not hits and not indirect:
             return f"Вызовов {target} {scope} не найдено. {_CALLS_NOTE}"
         limit = self.settings.max_results * 4
-        lines = [f"Вызовы {target} {scope}: найдено {len(hits)}, показано {min(limit, len(hits))}."]
-        for number, hit in enumerate(hits[:limit], 1):
+        if hits:
+            shown = min(limit, len(hits))
+            lines = [f"Вызовы {target} {scope}: найдено {len(hits)}, показано {shown}."]
+            lines += self._call_lines(hits[:limit], selected)
+            if len(hits) > limit:
+                lines.append("Остальные не показаны: уточните module или project.")
+        else:
+            lines = [f"Прямых вызовов {target} {scope} нет."]
+        if indirect:
+            shown = min(limit, len(indirect))
+            lines += [
+                "",
+                f"Ещё {len(indirect)} вызовов {method} через переменную или выражение, модуль "
+                f"не определён (например Менеджер.{method}()); показано {shown}:",
+                *self._call_lines(indirect[:limit], selected),
+            ]
+        if not module and len({h.get("owner", h.get("qualifier")) for h in hits}) > 1:
+            lines.append(
+                "Имя вызывается у разных объектов: укажите module, чтобы оставить вызовы "
+                "одного модуля."
+            )
+        if truncated:
+            lines.append(
+                f"Из индекса прочитано {_CALLS_SCAN} мест — это предел, часть вызовов могла "
+                "не попасть: укажите project."
+            )
+        lines.append(_CALLS_NOTE)
+        return "\n".join(lines)
+
+    def _call_lines(self, hits: list[dict[str, Any]], selected: Project | None) -> list[str]:
+        lines = []
+        for number, hit in enumerate(hits, 1):
             where_text = to_host_path(
                 hit.get("path", ""),
                 root=self.settings.projects_root,
@@ -257,15 +372,7 @@ class CodeService:
             module_title = hit.get("module", "")
             lines.append(f"{number}. {prefix}{module_title} → {caller}: {hit.get('text', '')}")
             lines.append(f"   {where_text}:{hit.get('line')}")
-        if len(hits) > limit:
-            lines.append("Остальные не показаны: уточните module или project.")
-        if not module and len({h.get("qualifier") for h in hits}) > 1:
-            lines.append(
-                "Имя вызывается у разных объектов: укажите module, чтобы оставить вызовы "
-                "одного модуля."
-            )
-        lines.append(_CALLS_NOTE)
-        return "\n".join(lines)
+        return lines
 
     async def search(
         self, query: str, project: str | None = None, module: str | None = None

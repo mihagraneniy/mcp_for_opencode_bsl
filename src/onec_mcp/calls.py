@@ -27,6 +27,22 @@ class Call:
     qualifier: str  # имя перед точкой в нижнем регистре; "" — без точки; "?" — выражение
     line: int
     column: int
+    # Вся цепочка имён перед методом: «справочники.товары» для Справочники.Товары.Метод(;
+    # "" — без точки; "?" — выражение
+    owner: str = ""
+
+
+def _owner(tokens: list[Token], dot: int) -> str:
+    """Цепочка «имя.имя» перед точкой с индексом dot; EXPRESSION, если в ней выражение."""
+    parts: list[str] = []
+    index = dot - 1
+    while index >= 0 and tokens[index].kind == "id":
+        parts.append(tokens[index].value.lower())
+        if index >= 1 and tokens[index - 1].value == ".":
+            index -= 2
+            continue
+        return ".".join(reversed(parts))
+    return EXPRESSION
 
 
 def iter_calls(tokens: list[Token]) -> Iterator[Call]:
@@ -36,12 +52,11 @@ def iter_calls(tokens: list[Token]) -> Iterator[Call]:
         previous = tokens[index - 1] if index > 0 else None
         if previous is not None and previous.kind == "id" and previous.value.lower() in _NOT_CALLS:
             continue
-        qualifier = ""
+        qualifier = owner = ""
         if previous is not None and previous.value == ".":
-            owner = tokens[index - 2] if index > 1 else None
-            named = owner is not None and owner.kind == "id"
-            qualifier = owner.value.lower() if named else EXPRESSION
-        yield Call(token.value, qualifier, token.line, token.column)
+            owner = _owner(tokens, index - 1)
+            qualifier = owner.rsplit(".", 1)[-1]
+        yield Call(token.value, qualifier, token.line, token.column, owner)
 
 
 def find_calls(text: str, names: set[str] | None = None) -> list[Call]:

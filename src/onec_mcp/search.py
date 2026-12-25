@@ -312,14 +312,27 @@ class SearchIndex:
         return [point.payload or {} for point in response.points]
 
     async def find(
-        self, field: str, value: str, *, limit: int = 20, fields: list[str] | None = None
+        self,
+        field: str,
+        value: str,
+        *,
+        limit: int = 20,
+        fields: list[str] | None = None,
+        also: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Точный поиск по ключевому полю (в том числе по элементу списка)."""
+        """Точный поиск по ключевому полю (в том числе по элементу списка); also —
+        дополнительные условия «поле = значение»."""
         if not await self.exists():
             raise SearchError("индекс не создан")
+        conditions = [(field, value), *(also or {}).items()]
         points, _ = await self.client.scroll(
             self.collection,
-            scroll_filter=_equals(field, value),
+            scroll_filter=models.Filter(
+                must=[
+                    models.FieldCondition(key=key, match=models.MatchValue(value=item))
+                    for key, item in conditions
+                ]
+            ),
             limit=limit,
             with_payload=fields if fields is not None else True,
         )

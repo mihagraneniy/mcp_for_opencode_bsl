@@ -14,7 +14,7 @@ from . import bsl_ls
 from .bsl_ls import SEVERITY_ORDER, Diagnostic
 from .config import Settings
 from .help import HelpError
-from .module_context import NOT_RESTORED, inside, prepare
+from .module_context import NOT_RESTORED, PARTIAL_ONLY, inside, prepare
 from .platform_check import HelpLookup, PlatformReport, check_platform, global_module_exports
 from .projects import (
     Project,
@@ -24,15 +24,17 @@ from .projects import (
     to_container_path,
     to_host_path,
 )
-from .tx_check import STANDARD, TxIssue, check_transactions
+from .synthetic import KINDS, UNKNOWN, kind_of, prepare_code
+from .tx_check import STANDARD, TxIssue, check_module, check_transactions
 
 Analyzer = Callable[[Path, Settings], Awaitable[list[Diagnostic]]]
 
 BSL_SUFFIXES = {".bsl", ".os"}
 CODE_LABEL = "<код>"
 MAX_MESSAGE = 200
-# Сколько кодов свёрнутых замечаний перечислять в ответе
-MAX_FOLDED_CODES = 8
+# Сколько разных сообщений одного кода перечислять при запросе diagnostic; места
+# остальных идут одной строкой, так что в ответ помещаются все
+MAX_CODE_MESSAGES = 60
 MINOR = ("info", "hint")
 # Уровень BSL LS — это тип диагностики, а не важность дефекта: «ошибкой» BSL LS считает
 # и шрифт в коде. Точно ломает модуль только синтаксис, он идёт первым блоком
@@ -51,9 +53,19 @@ NOT_CHECKED = (
     "Не проверяется: методы и свойства переменных (нужен вывод типов) и объекты "
     "конфигурации — для них скиллы 1c-bsl-validate и 1c-query-validate."
 )
+TX_SCOPE = (
+    "Проверена форма транзакции внутри каждого метода; транзакция вызывающего кода не "
+    "учитывается."
+)
+TX_PREFIX = "tx."
 # Больше модулей в папке — проверку по справке не делаем, это слишком долго
 MAX_PLATFORM_FILES = 500
 Source = tuple[str, str]
+
+# Чем проверялся контекст модуля — для строки «Чем проверено»
+CONTEXT_FULL = "вся выгрузка"
+CONTEXT_OBJECT = "выгрузка, только этот объект"
+CONTEXT_NONE = "нет, тип модуля неизвестен"
 
 
 class CheckError(ValueError):
@@ -64,6 +76,13 @@ class CheckError(ValueError):
 class CheckResult:
     text: str
     errors: int
+
+
+@dataclass(frozen=True)
+class Analysis:
+    diagnostics: list[Diagnostic]
+    note: str  # строка «Контекст…» для ответа
+    used: str  # контекст для строки «Чем проверено»
 
 
 def _short(message: str) -> str:
@@ -87,6 +106,35 @@ def apply_overrides(
     return result, changed
 
 
+def checked_line(
+    settings: Settings,
+    context_used: str,
+    platform: PlatformReport | None,
+    transactions: list[TxIssue] | None,
+    tx_note: str,
+) -> str:
+    """Одна строка: чем проверен код — чтобы агент мог честно написать это в отчёте."""
+    config = settings.bsl_ls_config
+    used_file = config is not None and config.is_file()
+    options = f"настройки {config.name}" if used_file and config else "настройки по умолчанию"
+    if platform is None:
+        help_text = "не подключена"
+    elif platform.skipped:
+        help_text = f"пропущена ({platform.note})"
+    else:
+        help_text = f"{platform.version}, выполнена"
+    if tx_note:
+        tx_text = "пропущена"
+    elif transactions is None:
+        tx_text = "не выполнялась"
+    else:
+        tx_text = "выполнена"
+    return (
+        f"Чем проверено: BSL LS {settings.bsl_ls_version} ({options}); контекст конфигурации — "
+        f"{context_used}; справка платформы — {help_text}; проверка транзакций — {tx_text}."
+    )
+
+
 def format_result(
     diagnostics: list[Diagnostic],
     *,
@@ -98,9 +146,10 @@ def format_result(
     transactions: list[TxIssue] | None = None,
     tx_note: str = "",
     context_note: str = "",
+    context_used: str = CONTEXT_NONE,
 ) -> CheckResult:
     """Ответ модели. Ошибки и предупреждения — списком, замечания и подсказки — счётчиками
-    по кодам (их список — по only_code), чтобы стилевой шум не забивал контекст."""
+    по кодам. only_code — все места одного кода (BSL LS или tx.*), без других разделов."""
     diagnostics, changed = apply_overrides(diagnostics, settings.severity_overrides)
     diagnostics.sort(key=lambda d: (_GROUP_ORDER[_group(d)], d.path, d.line, d.column))
     counts = Counter(_group(d) for d in diagnostics)
@@ -108,28 +157,38 @@ def format_result(
     lines = [
         f"BSL LS {settings.bsl_ls_version}: файлов {files}. Синтаксических ошибок: "
         f"{counts[SYNTAX]}. По уровню BSL LS — ошибка: {counts['error']}, "
-        f"предупреждение: {counts['warning']}, замечание: {counts['info'] + counts['hint']}."
+        f"предупреждение: {counts['warning']}, замечание: {counts['info'] + counts['hint']}.",
+        checked_line(settings, context_used, platform, transactions, tx_note),
     ]
     if context_note:
         lines.append(context_note)
-    if only_code:
-        wanted = only_code.strip().lower()
-        listed = [d for d in diagnostics if d.code.lower() == wanted]
-        minor: list[Diagnostic] = []
-    else:
-        listed = [d for d in diagnostics if _group(d) not in MINOR]
-        minor = [d for d in diagnostics if _group(d) in MINOR]
-    if only_code and not listed:
-        lines.append(f"Диагностик с кодом {only_code.strip()} нет.")
-    elif not listed:
+
+    wanted = (only_code or "").strip()
+    if wanted.lower().startswith(TX_PREFIX):
+        lines += _tx_code_lines(transactions or [], tx_note, wanted)
+        return CheckResult(text="\n".join(lines), errors=errors)
+    if wanted:
+        listed = [d for d in diagnostics if d.code.lower() == wanted.lower()]
+        if listed:
+            lines += ["", *_code_lines(listed, display)]
+        else:
+            lines.append(
+                f"Диагностик с кодом {wanted} нет. Коды проверки транзакций начинаются с tx."
+            )
+        return CheckResult(text="\n".join(lines), errors=errors)
+
+    listed = [d for d in diagnostics if _group(d) not in MINOR]
+    minor = [d for d in diagnostics if _group(d) in MINOR]
+    if not listed:
         lines.append(
             "Синтаксис в порядке, ошибок и предупреждений BSL LS нет."
             if minor
             else "Проблем не найдено."
         )
-    if listed:
+    else:
+        limit = settings.max_diagnostics
         section = None
-        for item in listed[: settings.max_diagnostics]:
+        for item in listed[:limit]:
             if _group(item) != section:
                 section = _group(item)
                 lines += ["", f"{_SECTIONS[section]}:"]
@@ -137,11 +196,13 @@ def format_result(
             lines.append(
                 f"- {display(item.path)}:{item.line}:{item.column}{code} — {_short(item.message)}"
             )
-        if len(listed) > settings.max_diagnostics:
+        if len(listed) > limit:
+            hidden = Counter(d.code or "без кода" for d in listed[limit:])
+            top = hidden.most_common(1)[0][0]
             lines += [
                 "",
-                f"Показано {settings.max_diagnostics} из {len(listed)}. "
-                "Исправьте ошибки и проверьте снова или сузьте проверку до файла.",
+                f"Показано {limit} из {len(listed)}. Не показаны: {_counts(hidden)}.",
+                f"Все места одного кода — check_code с diagnostic=\"{top}\".",
             ]
         if any(_group(item) != SYNTAX for item in listed):
             lines.append(LEVEL_NOTE)
@@ -165,15 +226,43 @@ def _group(item: Diagnostic) -> str:
     return SYNTAX if item.code.lower() in SYNTAX_CODES else item.severity
 
 
+def _counts(counter: Counter[str]) -> str:
+    return ", ".join(f"{code} ×{count}" for code, count in counter.most_common())
+
+
+def _places(by_path: dict[str, list[int]]) -> str:
+    return "; ".join(
+        f"{path} стр. {', '.join(str(n) for n in sorted(set(numbers)))}"
+        for path, numbers in by_path.items()
+    )
+
+
+def _code_lines(items: list[Diagnostic], display: Callable[[str], str]) -> list[str]:
+    """Все места одного кода: сообщение один раз, места — номерами строк."""
+    first = items[0]
+    lines = [f"{first.code} ({_SECTIONS[_group(first)]}): мест {len(items)}."]
+    groups: dict[str, dict[str, list[int]]] = {}
+    for item in items:
+        groups.setdefault(item.message, {}).setdefault(display(item.path), []).append(item.line)
+    messages = list(groups.items())
+    for message, by_path in messages[:MAX_CODE_MESSAGES]:
+        lines.append(f"- {_short(message)} — {_places(by_path)}")
+    rest: dict[str, list[int]] = {}
+    for _, by_path in messages[MAX_CODE_MESSAGES:]:
+        for path, numbers in by_path.items():
+            rest.setdefault(path, []).extend(numbers)
+    if rest:
+        count = sum(len(numbers) for numbers in rest.values())
+        lines.append(f"- ещё {count} мест с другими сообщениями — {_places(rest)}")
+    return lines
+
+
 def _folded_lines(minor: list[Diagnostic]) -> list[str]:
     by_code = Counter(d.code or "без кода" for d in minor)
-    top = by_code.most_common(MAX_FOLDED_CODES)
-    listed = ", ".join(f"{code} ×{count}" for code, count in top)
-    if len(by_code) > len(top):
-        listed += f" и ещё кодов: {len(by_code) - len(top)}"
+    top = by_code.most_common(1)[0][0]
     return [
-        f"Свёрнуто замечаний и подсказок: {len(minor)} ({listed}).",
-        f"Список по одному коду: check_code с diagnostic=\"{top[0][0]}\". "
+        f"Свёрнуто замечаний и подсказок: {len(minor)} ({_counts(by_code)}).",
+        f"Список по одному коду: check_code с diagnostic=\"{top}\". "
         "Что значит код — v8std_explain_diagnostics([\"bslls:Код\"]), если подключён v8std.",
     ]
 
@@ -184,8 +273,23 @@ def _tx_lines(issues: list[TxIssue], note: str, limit: int) -> list[str]:
     lines = [f"Транзакции: замечаний {len(issues)}."]
     lines += [f"- {i.label}:{i.line} {i.code} — {i.message}" for i in issues[:limit]]
     if len(issues) > limit:
-        lines.append(f"Показано {limit} из {len(issues)}.")
-    lines.append(STANDARD)
+        hidden = Counter(issue.code for issue in issues[limit:])
+        lines.append(f"Показано {limit} из {len(issues)}. Не показаны: {_counts(hidden)}.")
+    lines += [TX_SCOPE, STANDARD]
+    return lines
+
+
+def _tx_code_lines(issues: list[TxIssue], note: str, wanted: str) -> list[str]:
+    """Замечания о транзакциях с одним кодом; «tx.*» — все."""
+    if note:
+        return [f"Проверка транзакций пропущена: {note}"]
+    key = wanted.lower()
+    picked = issues if key in ("tx.*", "tx.") else [i for i in issues if i.code.lower() == key]
+    if not picked:
+        return [f"Замечаний о транзакциях с кодом {wanted} нет."]
+    lines = ["", f"Транзакции, {wanted}: замечаний {len(picked)}."]
+    lines += [f"- {i.label}:{i.line} {i.code} — {i.message}" for i in picked]
+    lines += [TX_SCOPE, STANDARD]
     return lines
 
 
@@ -219,15 +323,22 @@ def _only(diagnostics: list[Diagnostic], prefix: str) -> list[Diagnostic]:
     return result
 
 
+def _drop_partial(diagnostics: list[Diagnostic]) -> list[Diagnostic]:
+    """Убирает диагностики, которые верны только на полном составе конфигурации."""
+    return [d for d in diagnostics if d.code.lower() not in PARTIAL_ONLY]
+
+
 async def _analyze_with_context(
     target: Path, stop: Path, settings: Settings, analyzer: Analyzer, tmp: Path
-) -> tuple[list[Diagnostic], str] | None:
+) -> Analysis | None:
     """BSL LS с контекстом выгрузки; None — контекст восстановить не удалось."""
     context = prepare(target, stop, tmp / "context")
     if context is None:
         return None
-    diagnostics = await analyzer(context.src, settings)
-    return _only(diagnostics, context.prefix), context.note
+    diagnostics = _only(await analyzer(context.src, settings), context.prefix)
+    if context.partial:
+        return Analysis(_drop_partial(diagnostics), context.note, CONTEXT_OBJECT)
+    return Analysis(diagnostics, context.note, CONTEXT_FULL)
 
 
 def _read(path: Path) -> str:
@@ -264,21 +375,38 @@ async def _check_text(
     analyzer: Analyzer,
     lookup: HelpLookup | None,
     only_code: str | None = None,
+    module: str | None = None,
 ) -> CheckResult:
+    kind = None
+    if module and module.strip():
+        kind = kind_of(module)
+        if kind is None:
+            raise CheckError(
+                f"Неизвестный вид модуля «{module}»: объект, менеджер, форма, общий или команда"
+            )
     project = _optional_project(project_name, settings) if lookup is not None else None
     with tempfile.TemporaryDirectory(prefix="check-") as tmp:
-        module = Path(tmp) / "Module.bsl"
-        module.write_text(code, encoding="utf-8-sig")
-        diagnostics = await analyzer(Path(tmp), settings)
+        if kind is not None:
+            context = prepare_code(code, kind, Path(tmp))
+            found = _only(await analyzer(context.src, settings), context.prefix)
+            analysis = Analysis(
+                _drop_partial(found), context.note, f"синтетическая, {KINDS[kind][0]}"
+            )
+        else:
+            module_file = Path(tmp) / "Module.bsl"
+            module_file.write_text(code, encoding="utf-8-sig")
+            analysis = Analysis(await analyzer(Path(tmp), settings), UNKNOWN, CONTEXT_NONE)
     platform = await _platform([(CODE_LABEL, code)], lookup, project)
     return format_result(
-        diagnostics,
+        analysis.diagnostics,
         files=1,
         settings=settings,
         display=lambda _: CODE_LABEL,
         platform=platform,
         only_code=only_code,
-        transactions=check_transactions([(CODE_LABEL, code)]),
+        transactions=check_module(CODE_LABEL, code, object_module=kind == "объект"),
+        context_note=analysis.note,
+        context_used=analysis.used,
     )
 
 
@@ -321,25 +449,26 @@ async def _check_path(
         if real.suffix.lower() not in BSL_SUFFIXES:
             raise CheckError(f"Это не модуль BSL: {path}. Нужен файл .bsl или папка")
         with tempfile.TemporaryDirectory(prefix="check-") as tmp:
-            found = await _analyze_with_context(real, real_root, settings, analyzer, Path(tmp))
-            if found is None:
+            analysis = await _analyze_with_context(real, real_root, settings, analyzer, Path(tmp))
+            if analysis is None:
                 single = Path(tmp) / "file"
                 single.mkdir()
                 shutil.copy2(real, single / real.name)
-                found = await analyzer(single, settings), NOT_RESTORED
-        diagnostics, context_note = found
+                found = await analyzer(single, settings)
+                analysis = Analysis(found, NOT_RESTORED, CONTEXT_NONE)
         shown = host(target)
         source = [(shown, _read(real))]
         platform = await _platform(source, lookup, project)
         return format_result(
-            diagnostics,
+            analysis.diagnostics,
             files=1,
             settings=settings,
             display=lambda _: shown,
             platform=platform,
             only_code=only_code,
             transactions=check_transactions(source),
-            context_note=context_note,
+            context_note=analysis.note,
+            context_used=analysis.used,
         )
 
     if real.is_dir():
@@ -347,10 +476,9 @@ async def _check_path(
         if not modules:
             raise CheckError(f"В папке {path} нет файлов .bsl")
         with tempfile.TemporaryDirectory(prefix="check-") as tmp:
-            found = await _analyze_with_context(real, real_root, settings, analyzer, Path(tmp))
-            if found is None:
-                found = await analyzer(real, settings), NOT_RESTORED
-        diagnostics, context_note = found
+            analysis = await _analyze_with_context(real, real_root, settings, analyzer, Path(tmp))
+            if analysis is None:
+                analysis = Analysis(await analyzer(real, settings), NOT_RESTORED, CONTEXT_NONE)
 
         def display(rel: str) -> str:
             return host(f"{target.rstrip('/')}/{rel}")
@@ -363,7 +491,7 @@ async def _check_path(
         )
         too_many = len(modules) > MAX_PLATFORM_FILES
         return format_result(
-            diagnostics,
+            analysis.diagnostics,
             files=len(modules),
             settings=settings,
             display=display,
@@ -371,7 +499,8 @@ async def _check_path(
             only_code=only_code,
             transactions=check_transactions(sources),
             tx_note=f"модулей больше {MAX_PLATFORM_FILES}, сузьте проверку" if too_many else "",
-            context_note=context_note,
+            context_note=analysis.note,
+            context_used=analysis.used,
         )
 
     raise CheckError(f"Путь не найден: {path}")
@@ -386,11 +515,13 @@ async def run_check(
     analyzer: Analyzer | None = None,
     lookup: HelpLookup | None = None,
     only_code: str | None = None,
+    module: str | None = None,
 ) -> CheckResult:
     """Проверяет код текстом (code) или файл/папку выгрузки (path).
 
     lookup — справка платформы для уровня 2; без неё проверяется только BSL LS.
-    only_code — показать все диагностики с этим кодом, включая свёрнутые замечания.
+    only_code — все места одного кода (BSL LS или tx.*), включая свёрнутые замечания.
+    module — вид модуля для кода текстом: объект, менеджер, форма, общий, команда.
     """
     has_code = bool(code and code.strip())
     has_path = bool(path and path.strip())
@@ -398,7 +529,14 @@ async def run_check(
         raise CheckError(
             "Передайте ровно один параметр: code (текст BSL) или path (файл или папка)"
         )
+    if has_path and module and module.strip():
+        raise CheckError(
+            "module указывается только вместе с code: у файла выгрузки вид модуля известен "
+            "по его пути"
+        )
     analyzer = analyzer or bsl_ls.analyze
     if has_code:
-        return await _check_text(code or "", project, settings, analyzer, lookup, only_code)
+        return await _check_text(
+            code or "", project, settings, analyzer, lookup, only_code, module
+        )
     return await _check_path(path or "", project, settings, analyzer, lookup, only_code)

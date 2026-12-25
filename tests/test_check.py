@@ -92,9 +92,10 @@ async def test_filter_by_code_shows_folded(settings: Settings) -> None:
     result = await run_check(
         code="x", path=None, project=None, settings=settings, analyzer=fake, only_code="typo"
     )
-    assert f"- {CODE_LABEL}:3:1 Typo — текст" in result.text
-    assert f"- {CODE_LABEL}:7:1 Typo — текст" in result.text
-    assert f"- {CODE_LABEL}:2:1 X" not in result.text
+    # Сообщение один раз, места — номерами строк (M-5)
+    assert "Typo (Уровень BSL LS «замечание»): мест 2." in result.text
+    assert f"- текст — {CODE_LABEL} стр. 3, 7" in result.text
+    assert f"{CODE_LABEL}:2:1 X" not in result.text
     assert "Свёрнуто" not in result.text
 
     result = await run_check(
@@ -135,6 +136,7 @@ async def test_transactions_section(settings: Settings) -> None:
     assert "Транзакции: замечаний 1." in result.text
     assert f"- {CODE_LABEL}:2 tx.no-try — " in result.text
     assert "Эталон: НачатьТранзакцию" in result.text
+    assert "транзакция вызывающего кода не учитывается" in result.text
     # Ошибкой это не считается: код возврата зависит только от BSL LS
     assert result.errors == 0
 
